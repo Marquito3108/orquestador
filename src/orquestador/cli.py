@@ -57,6 +57,9 @@ def parser() -> argparse.ArgumentParser:
     tl.add_argument("--project")
     te = tsub.add_parser("events")
     te.add_argument("task_id")
+    tc = tsub.add_parser("cancel", help="marca la tarea como aborted: run y gate ya no la reanudan")
+    tc.add_argument("task_id")
+    tc.add_argument("--reason", required=True)
 
     r = sub.add_parser("run", help="ejecuta una tarea hasta terminar o hasta un gate")
     r.add_argument("task_id")
@@ -334,6 +337,9 @@ def _task(args, db: Db) -> int:
     elif args.tcmd == "events":
         for e in db.events(args.task_id):
             console.print(f"{e['ts']} [cyan]{e['kind']}[/] {e['detail'][:300]}")
+    elif args.tcmd == "cancel":
+        db.cancel(args.task_id, args.reason)
+        console.print(f"Tarea [bold]{args.task_id}[/] cancelada. run y gate ya no la reanudan.")
     return 0
 
 

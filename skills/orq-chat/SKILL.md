@@ -66,3 +66,4 @@ interfaz, y tras aprobarlo escriben por separado el implementador (código), el 
 - Nunca escribas tokens ni contraseñas en tareas, comentarios de Jira o mensajes. El token de Jira vive solo en su
   variable de entorno.
 - Publicar (push) lo hace el orquestador según el perfil; tú no corres git en los proyectos.
+- Para detener una tarea usa `... task cancel <id> --reason "..."`. No edites `orq.db` a mano. Una tarea `aborted` no sigue con `run` ni con `gate`.

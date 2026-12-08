@@ -166,6 +166,16 @@ class Db:
             return self.conn.execute("SELECT * FROM tasks WHERE project = ? ORDER BY created_at", (project,)).fetchall()
         return self.conn.execute("SELECT * FROM tasks ORDER BY created_at").fetchall()
 
+    def cancel(self, task_id: str, reason: str) -> None:
+        """Saca la tarea de circulación. `orq run` no la reintenta y `orq gate` ya no la reanuda."""
+        row = self.task(task_id)
+        if row["status"] in ("done", "aborted"):
+            raise OrqError(f"la tarea {task_id} ya está {row['status']}: no se cancela")
+        why = reason.strip()
+        if not why:
+            raise OrqError("cancelar exige el motivo (--reason)")
+        self.set_status(task_id, "aborted", why)
+
     def set_status(self, task_id: str, status: str, detail: str = "", gate: dict | None = None) -> None:
         with self.conn:
             self.conn.execute("UPDATE tasks SET status = ?, detail = ?, pending_gate = ?, updated_at = ? WHERE id = ?",

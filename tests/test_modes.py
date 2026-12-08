@@ -141,6 +141,19 @@ def test_failed_agent_retries_the_same_step_and_keeps_the_worktree(ctx_factory, 
     assert "parcial.py" in branch_files(repo, "TO") and "nuevo.py" in branch_files(repo, "TO")
 
 
+def test_cancel_stops_the_task_and_run_does_not_resume_it(ctx_factory):
+    ctx = ctx_factory()
+    ctx.db.create_task("TO", "demo", "t", "req", "full")
+    ctx.db.set_status("TO", "failed", "implementer: el agente superó 1200s")
+    ctx.db.cancel("TO", "ya no se reintenta")
+    row = ctx.db.task("TO")
+    assert row["status"] == "aborted" and row["detail"] == "ya no se reintenta" and row["pending_gate"] is None
+    with pytest.raises(OrqError, match="aborted"):
+        start(ctx, "TO")
+    with pytest.raises(OrqError, match="ya está"):
+        ctx.db.cancel("TO", "otra vez")
+
+
 def test_continue_is_refused_outside_full(ctx_factory):
     ctx = ctx_factory({"planner": plan()})
     ctx.db.create_task("F6", "demo", "t", "req", "supervised")
