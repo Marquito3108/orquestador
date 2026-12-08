@@ -1,0 +1,142 @@
+"""Permisos: perfiles base, traducción a herramientas del agente y verificación del diff.
+
+Dos capas independientes: (1) el runner solo concede las herramientas/rutas/comandos del perfil; (2) tras cada paso con
+escritura el orquestador revisa los archivos cambiados contra el perfil y detiene la tarea si algo se salió.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from functools import lru_cache
+
+from .detect import SECRET_DEFAULTS, Detection
+from .profile import Gates, Permissions, ProjectProfile
+
+ALWAYS_PROTECTED = [".git/**", "**/.git/**", "**/node_modules/**"]
+CI_PATHS = [".github/workflows/**", ".gitlab-ci.yml", "Jenkinsfile", "**/Jenkinsfile", "azure-pipelines.yml"]
+DENIED_COMMANDS = ["git", "rm -rf", "del /s", "format", "shutdown", "curl", "wget", "ssh", "scp"]
+PROFILE_HELP = {
+    "estricto": "Modos verify y supervised. Comandos exactos. Manifiestos, lockfiles y CI protegidos. Commits solo locales.",
+    "equilibrado": "Los tres modos (verify, supervised, full). Comandos exactos. Lockfiles y CI protegidos. "
+                   "Commits solo locales.",
+    "autonomo": "Los tres modos; full además publica la rama orq/<tarea>. Comandos con argumentos. Red permitida. "
+                "Solo .git y secretos protegidos.",
+}
+
+
+def defaults(profile: str, det: Detection, commands: list[str]) -> tuple[Permissions, Gates]:
+    secrets = list(dict.fromkeys(SECRET_DEFAULTS + [h for h in det.secret_hints if not h.startswith(".env")]))
+    if any("spring-boot" in c.frameworks for c in det.components):
+        secrets += ["**/application-*.yml", "**/application-*.yaml", "**/application-*.properties"]
+    lock = [f"**/{p.rsplit('/', 1)[-1]}" for p in det.lockfiles]
+    manifests = [f"**/{p.rsplit('/', 1)[-1]}" for p in det.manifests]
+    push = "push_branch" if det.is_git and det.remote else "local_commit"
+    git = "local_commit" if det.is_git else "none"
+    if profile == "estricto":
+        perms = Permissions(profile=profile, protected_paths=_u(ALWAYS_PROTECTED + manifests + lock + CI_PATHS),
+                            secret_paths=secrets, allowed_commands=commands, git=git, modes=["verify", "supervised"])
+        gates = Gates(max_retries=2, max_auto_tasks=0)
+    elif profile == "autonomo":
+        perms = Permissions(profile=profile, protected_paths=_u(ALWAYS_PROTECTED), secret_paths=secrets,
+                            allowed_commands=commands, command_prefixes=True, network=True,
+                            git=push if det.is_git else "none", modes=["verify", "supervised", "full"])
+        gates = Gates(max_retries=3, max_auto_tasks=20)
+    else:
+        perms = Permissions(profile="equilibrado", protected_paths=_u(ALWAYS_PROTECTED + lock + CI_PATHS),
+                            secret_paths=secrets, allowed_commands=commands, git=git,
+                            modes=["verify", "supervised", "full"])
+        gates = Gates(max_retries=2, max_auto_tasks=10)
+    return perms, gates
+
+
+def _u(items: list[str]) -> list[str]:
+    return list(dict.fromkeys(items))
+
+
+# ---------------------------------------------------------------- coincidencia de rutas (estilo gitignore simplificado)
+
+@lru_cache(maxsize=1024)
+def _rx(pattern: str) -> re.Pattern:
+    p = pattern.replace("\\", "/").removeprefix("./")
+    out, i = "", 0
+    while i < len(p):
+        if p.startswith("**/", i):
+            out += "(?:.*/)?"; i += 3
+        elif p.startswith("**", i):
+            out += ".*"; i += 2
+        elif p[i] == "*":
+            out += "[^/]*"; i += 1
+        elif p[i] == "?":
+            out += "[^/]"; i += 1
+        else:
+            out += re.escape(p[i]); i += 1
+    if "/" not in p.rstrip("/"):  # patrón sin carpeta: aplica en cualquier nivel (como .gitignore)
+        out = "(?:.*/)?" + out
+    return re.compile(out + "(?:/.*)?$", re.IGNORECASE)
+
+
+def matches(path: str, patterns: list[str]) -> bool:
+    path = path.replace("\\", "/").removeprefix("./")
+    return any(_rx(p).match(path) for p in patterns)
+
+
+def check_changes(perms: Permissions, changed: list[str]) -> list[str]:
+    """Motivos por los que los archivos cambiados violan el perfil (vacío = todo en regla)."""
+    out = []
+    for f in changed:
+        if matches(f, perms.secret_paths):
+            out.append(f"{f}: ruta secreta")
+        elif matches(f, perms.protected_paths):
+            out.append(f"{f}: ruta protegida")
+        elif not matches(f, perms.write_paths):
+            out.append(f"{f}: fuera de las rutas de escritura")
+    return out
+
+
+def command_allowed(perms: Permissions, cmd: str) -> bool:
+    c = " ".join(cmd.split())
+    if any(c == d or c.startswith(d + " ") for d in DENIED_COMMANDS):
+        return False
+    allowed = [" ".join(a.split()) for a in perms.allowed_commands]
+    return c in allowed or (perms.command_prefixes and any(c.startswith(a + " ") for a in allowed))
+
+
+# ---------------------------------------------------------------- traducción a herramientas de Claude Code
+
+@dataclass
+class ToolGrant:
+    tools: list[str] = field(default_factory=list)
+    allowed: list[str] = field(default_factory=list)
+    disallowed: list[str] = field(default_factory=list)
+
+    @property
+    def context_only(self) -> bool:
+        return not self.tools
+
+
+def _scoped(tool: str, pattern: str) -> str:
+    p = pattern.replace("\\", "/")
+    return f"{tool}({p if p.startswith(('./', '/', '~')) else './' + p})"
+
+
+def grant_for(role: str, profile: ProjectProfile) -> ToolGrant:
+    perms = profile.permissions
+    if role == "reviewer":  # sin herramientas: el orquestador le da el diff y el contexto
+        return ToolGrant()
+    read = ["Read", "Grep", "Glob"]
+    g = ToolGrant(tools=list(read),
+                  allowed=[_scoped(t, p) for p in perms.read_paths for t in read],
+                  disallowed=[_scoped(t, p) for p in perms.secret_paths for t in read])
+    if perms.network:
+        g.tools += ["WebFetch", "WebSearch"]
+        g.allowed += ["WebFetch", "WebSearch"]
+    if role == "implementer":
+        g.tools += ["Edit", "Write"]
+        g.allowed += [_scoped(t, p) for p in perms.write_paths for t in ("Edit", "Write")]
+        g.disallowed += [_scoped(t, p) for p in perms.protected_paths + perms.secret_paths for t in ("Edit", "Write")]
+        cmds = [c for c in perms.allowed_commands if command_allowed(perms, c)]
+        if cmds:
+            g.tools.append("Bash")
+            g.allowed += [f"Bash({c}:*)" if perms.command_prefixes else f"Bash({c})" for c in cmds]
+        g.disallowed += [f"Bash({d}:*)" for d in DENIED_COMMANDS]
+    return g

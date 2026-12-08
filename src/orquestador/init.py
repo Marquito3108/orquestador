@@ -1,0 +1,268 @@
+"""`orq init`: detecta el proyecto, pregunta lo que falta (con lo detectado como respuesta por defecto) y guarda el perfil."""
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+from typing import Protocol
+
+from rich.console import Console
+from rich.prompt import Confirm, Prompt
+from rich.table import Table
+
+from . import paths
+from .db import Db
+from .detect import Detection, detect
+from .errors import OrqError
+from .jira import JiraClient
+from .permissions import PROFILE_HELP, defaults
+from .profile import (ARCHITECTURES, MODE_HELP, MODES, PERMISSION_PROFILES, Commands, Component, Jira, Models,
+                      Permissions, ProjectProfile, Workspace, save, slugify)
+from .tui import save_settings, settings
+
+
+class Asker(Protocol):
+    def text(self, question: str, default: str = "") -> str: ...
+    def choice(self, question: str, choices: list[str], default: str) -> str: ...
+    def confirm(self, question: str, default: bool = True) -> bool: ...
+
+
+class RichAsker:
+    def __init__(self, console: Console):
+        self.c = console
+
+    def text(self, question: str, default: str = "") -> str:
+        return Prompt.ask(question, default=default, console=self.c) or ""
+
+    def choice(self, question: str, choices: list[str], default: str) -> str:
+        return Prompt.ask(question, choices=choices, default=default, console=self.c)
+
+    def confirm(self, question: str, default: bool = True) -> bool:
+        return Confirm.ask(question, default=default, console=self.c)
+
+
+class DefaultsAsker:
+    """`--yes`: acepta todo lo detectado. `answers` permite fijar respuestas concretas (pruebas, automatización)."""
+    def __init__(self, answers: dict[str, object] | None = None):
+        self.answers = answers or {}
+
+    def _get(self, question: str, default):
+        q = question.strip().lower()
+        if any(k.lower() == q for k in self.answers):
+            return next(v for k, v in self.answers.items() if k.lower() == q)
+        hits = [(k, v) for k, v in self.answers.items() if q.startswith(k.lower())]
+        return max(hits, key=lambda kv: len(kv[0]))[1] if hits else default
+
+    def text(self, question: str, default: str = "") -> str:
+        return str(self._get(question, default))
+
+    def choice(self, question: str, choices: list[str], default: str) -> str:
+        v = str(self._get(question, default))
+        if v not in choices:
+            raise OrqError(f"respuesta inválida para «{question}»: {v} (opciones: {', '.join(choices)})")
+        return v
+
+    def confirm(self, question: str, default: bool = True) -> bool:
+        return bool(self._get(question, default))
+
+
+def _csv(text: str) -> list[str]:
+    return [x.strip() for x in text.split(",") if x.strip()]
+
+
+def show_detection(console: Console, det: Detection) -> None:
+    console.rule(f"[bold]Detección: {det.root}")
+    console.print(f"Git: {'sí' if det.is_git else 'no'}" + (f" (rama {det.branch}, remote {det.remote or '-'})" if det.is_git else ""))
+    console.print(f"Arquitectura sugerida: [bold]{det.architecture}[/] — {'; '.join(det.reasons) or 'sin señales'}")
+    console.print("Lenguajes: " + (", ".join(f"{k} ({v})" for k, v in det.language_files.items()) or "ninguno"))
+    if det.components:
+        t = Table("Componente", "Ruta", "Tipo", "Lenguajes", "Frameworks", "build", "test", "lint")
+        for c in det.components:
+            t.add_row(c.name, c.path, c.kind, ", ".join(c.languages), ", ".join(c.frameworks),
+                      c.commands.build or "-", c.commands.test or "-", c.commands.lint or "-")
+        console.print(t)
+    if det.infra:
+        console.print("Infraestructura: " + ", ".join(det.infra[:12]))
+    if det.conventions:
+        console.print("Convenciones: " + ", ".join(det.conventions))
+
+
+def _edit_component(ask: Asker, c: Component) -> Component:
+    kind = ask.text(f"  Tipo de {c.name}", c.kind)
+    langs = _csv(ask.text(f"  Lenguajes de {c.name}", ", ".join(c.languages)))
+    cmds = Commands(build=ask.text(f"  Comando build de {c.name} (vacío = ninguno)", c.commands.build or "") or None,
+                    test=ask.text(f"  Comando test de {c.name} (vacío = ninguno)", c.commands.test or "") or None,
+                    lint=ask.text(f"  Comando lint de {c.name} (vacío = ninguno)", c.commands.lint or "") or None,
+                    run=c.commands.run)
+    return c.model_copy(update={"kind": kind, "languages": langs, "commands": cmds})
+
+
+def _new_components(ask: Asker, languages: list[str]) -> list[Component]:
+    out: list[Component] = []
+    while ask.confirm("¿Agregar un componente (app, servicio, paquete)?", default=False):
+        name = ask.text("  Nombre", f"app{len(out) + 1}")
+        out.append(Component(
+            name=name, path=ask.text("  Ruta relativa", name), kind=ask.text("  Tipo (frontend, backend, cli, ...)", "otro"),
+            languages=_csv(ask.text("  Lenguajes", ", ".join(languages[:1]))),
+            frameworks=_csv(ask.text("  Frameworks (separados por coma)", "")),
+            commands=Commands(build=ask.text("  Comando build", "") or None, test=ask.text("  Comando test", "") or None,
+                              lint=ask.text("  Comando lint", "") or None)))
+    return out
+
+
+def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> ProjectProfile:
+    root = root.resolve()
+    if not root.is_dir():
+        raise OrqError(f"no existe la carpeta {root}")
+    det = detect(root)
+    show_detection(console, det)
+
+    console.rule("[bold]Proyecto")
+    name = ask.text("Nombre del proyecto", root.name)
+    slug = slugify(name)
+    if paths.profile_path(slug).exists() and not force:
+        raise OrqError(f"ya existe el perfil '{slug}' ({paths.profile_path(slug)}); usa --force para reconfigurarlo")
+    description = ask.text("¿Qué es o qué quieres construir? (una línea)", "")
+
+    console.rule("[bold]Arquitectura")
+    for k, v in ARCHITECTURES.items():
+        console.print(f"  [cyan]{k}[/]: {v}")
+    architecture = ask.choice("Arquitectura", list(ARCHITECTURES), det.architecture)
+    notes = ask.text("Notas de arquitectura (capas, patrones, p. ej. 'hexagonal + CQRS')", "")
+    if architecture == "otro" and not notes:
+        notes = ask.text("Describe la arquitectura", "")
+
+    console.rule("[bold]Lenguajes y componentes")
+    languages = _csv(ask.text("Lenguajes (separados por coma)", ", ".join(det.languages)))
+    components: list[Component] = []
+    for c in det.components:
+        if not ask.confirm(f"¿Incluir el componente {c.name} ({c.path})?", True):
+            continue
+        components.append(_edit_component(ask, c) if ask.confirm(f"¿Ajustar tipo/lenguajes/comandos de {c.name}?", False) else c)
+    components += _new_components(ask, languages)
+    for c in components:
+        languages += [lang for lang in c.languages if lang not in languages]
+    conventions = _csv(ask.text("Archivos de convenciones para los agentes", ", ".join(det.conventions)))
+
+    console.rule("[bold]Permisos y modos")
+    for k, v in MODE_HELP.items():
+        console.print(f"  modo [magenta]{k}[/]: {v}")
+    for k, v in PROFILE_HELP.items():
+        console.print(f"  [cyan]{k}[/]: {v}")
+    level = ask.choice("Perfil de permisos", list(PERMISSION_PROFILES), "equilibrado")
+    commands = list(dict.fromkeys(cmd for c in components for _, cmd in c.commands.items()))
+    perms, gates = defaults(level, det, commands)
+    if ask.confirm("¿Personalizar los permisos?", False):
+        perms = perms.model_copy(update={
+            "write_paths": _csv(ask.text("Rutas donde los agentes pueden escribir", ", ".join(perms.write_paths))),
+            "protected_paths": _csv(ask.text("Rutas protegidas (nadie escribe)", ", ".join(perms.protected_paths))),
+            "secret_paths": _csv(ask.text("Rutas secretas (nadie lee)", ", ".join(perms.secret_paths))),
+            "allowed_commands": _csv(ask.text("Comandos que el implementador puede ejecutar", ", ".join(perms.allowed_commands))),
+            "command_prefixes": ask.confirm("¿Permitir esos comandos con argumentos extra?", perms.command_prefixes),
+            "network": ask.confirm("¿Acceso a internet (WebFetch/WebSearch)?", perms.network),
+            "modes": _csv(ask.text(f"Modos permitidos ({', '.join(MODES)})", ", ".join(perms.modes))),
+        })
+        perms = type(perms).model_validate(perms.model_dump())
+        gates = gates.model_copy(update={
+            "max_retries": int(ask.text("Reintentos implementador↔revisor antes de escalar", str(gates.max_retries))),
+            "max_auto_tasks": int(ask.text("Tareas que full puede lanzarse solo por corrida", str(gates.max_auto_tasks))),
+        })
+
+    console.rule("[bold]Modelos")
+    runner = ask.choice("Motor de agentes", ["claude", "fake"], "claude")
+    models = Models(runner=runner,  # type: ignore[arg-type]
+                    planner=ask.text("Modelo del planificador", "opus"),
+                    implementer=ask.text("Modelo del implementador", "sonnet"),
+                    reviewer=ask.text("Modelo del revisor", "opus"))
+
+    workspace, perms = _ask_git(ask, console, det, root, components, perms)
+    jira = _ask_jira(ask, console, slug)
+    _ask_tui(ask, console)
+
+    profile = ProjectProfile(name=name, slug=slug, root=str(root), description=description, architecture=architecture,
+                             architecture_notes=notes, languages=languages, components=components,
+                             conventions=conventions, permissions=perms, models=models, gates=gates,
+                             workspace=workspace, jira=jira)
+    path = save(profile)
+    db = Db()
+    try:
+        db.upsert_project(slug, name, str(root), str(path))
+    finally:
+        db.close()
+    console.rule("[bold green]Listo")
+    console.print(f"Perfil guardado en {path}")
+    console.print(f"Siguiente: orq task new --project {slug} --mode verify --title \"...\" --requirement \"...\"")
+    return profile
+
+
+def _ask_git(ask: Asker, console: Console, det: Detection, root: Path, components: list[Component],
+             perms: Permissions) -> tuple[Workspace, Permissions]:
+    console.rule("[bold]Git: aislamiento, commits y subida de cambios")
+    is_git = det.is_git
+    repo_comps = [c for c in components if c.repo]
+    if not is_git and not repo_comps and ask.confirm(
+            "El proyecto no usa git. ¿Inicializarlo (git init + commit inicial)? Permite trabajar en ramas aisladas.", False):
+        _git_init(root)
+        is_git = True
+    choices = (["worktree"] if is_git else []) + (["multi_repo"] if repo_comps else []) + ["in_place"]
+    console.print("  worktree: rama orq/<tarea> del repo raíz · multi_repo: una rama orq/<tarea> en cada repo de "
+                  "componente que toque la tarea · in_place: directo en tu carpeta (sin commits ni push)")
+    isolation = ask.choice("Aislamiento de cada tarea", choices, choices[0])
+    if isolation == "in_place":
+        return Workspace(isolation="in_place"), perms.model_copy(update={"git": "none"})
+    base = ask.text("Rama base de las tareas (vacío = la rama actual de cada repo)",
+                    (det.branch or "") if isolation == "worktree" else "") or None
+    commits = ask.confirm("¿El orquestador hace commit de cada tarea en su rama orq/<tarea>?", True)
+    push = commits and ask.confirm("¿El orquestador puede SUBIR cambios (git push de la rama orq/<tarea>; nunca a la "
+                                   "rama base)?", perms.git == "push_branch")
+    remote = det.remote or "origin"
+    push_modes = perms.push_modes
+    if push:
+        remote = ask.text("Remote al que sube", remote)
+        which = ask.choice("¿En qué modos sube? (supervised = después de tu aprobación)", ["ambos", "supervised", "full"],
+                           "ambos")
+        push_modes = ["supervised", "full"] if which == "ambos" else [which]
+    git = "push_branch" if push else "local_commit" if commits else "none"
+    return (Workspace(isolation=isolation, base_branch=base, remote=remote),  # type: ignore[arg-type]
+            perms.model_copy(update={"git": git, "push_modes": push_modes}))
+
+
+def _ask_jira(ask: Asker, console: Console, slug: str) -> Jira:
+    console.rule("[bold]Jira")
+    if not ask.confirm("¿Conectar Jira a este proyecto?", False):
+        return Jira()
+    host = ask.text("Sitio de Jira (<sitio>.atlassian.net)", "")
+    email = ask.text("Correo de la cuenta dueña del token", "")
+    token_env = ask.text("Variable de entorno con el token (el token nunca se guarda)", "JIRA_API_TOKEN")
+    console.print(f"  {token_env}: {'definida' if os.environ.get(token_env) else '[yellow]NO definida[/] (defínela antes de usar Jira)'}")
+    keys = [k.upper() for k in _csv(ask.text("Claves de proyecto (separadas por coma, vacío = todas)", ""))]
+    jql = ask.text("JQL de la bandeja de entrada", Jira().jql)
+    label = ask.text("Etiqueta para que `orq auto` tome tickets solo (vacío = no tomar solo)", "orq")
+    mode = ask.choice("Modo de las tareas tomadas automáticamente", list(MODES), "full") if label else "full"
+    console.print("  read: solo lee · comment: comenta el resultado · comment_transition: además mueve el ticket")
+    write = ask.choice("¿Qué puede hacer el orquestador en Jira?", ["read", "comment", "comment_transition"], "read")
+    done = ask.text("Transición al terminar (p. ej. 'En revisión')", "") if write == "comment_transition" else ""
+    cfg = Jira(enabled=True, host=host, email=email, token_env=token_env, project_keys=keys, jql=jql, auto_label=label,
+               auto_mode=mode, write=write, done_transition=done)  # type: ignore[arg-type]
+    if os.environ.get(token_env) and ask.confirm("¿Probar la conexión ahora (solo lectura)?", True):
+        try:
+            console.print(f"  Conectado como {JiraClient(cfg).myself()}")
+        except OrqError as e:
+            console.print(f"  [red]No se pudo conectar:[/] {e}")
+    return cfg
+
+
+def _ask_tui(ask: Asker, console: Console) -> None:
+    console.rule("[bold]TUI")
+    auto = ask.confirm("¿Abrir el TUI (tareas, gates, backlog) automáticamente en otra terminal al usar el orquestador?",
+                       settings().get("tui_autostart", True))
+    save_settings(tui_autostart=auto)
+
+
+def _git_init(root: Path) -> None:
+    for args in (["init", "-q"], ["add", "-A"],
+                 ["-c", "user.name=orq", "-c", "user.email=orq@localhost", "commit", "-q", "--allow-empty", "-m",
+                  "orq: commit inicial"]):
+        proc = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise OrqError(f"git {' '.join(args)} falló: {proc.stderr.strip()}")

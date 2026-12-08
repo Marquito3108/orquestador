@@ -1,1 +1,103 @@
 # orquestador
+
+Orquestador multiagente que no está atado a ningún stack, sobre LangGraph y SQLite. Cada proyecto se configura una vez
+con `orq init`, que registra su arquitectura, lenguajes, componentes y comandos, permisos, modelos, espacio de trabajo,
+publicación de cambios y Jira. Después recibe tareas en uno de tres modos.
+
+| Modo | Qué hace | Quién aprueba |
+|---|---|---|
+| `verify` | Analiza y propone (plan, preguntas, tareas sugeridas, ADR). No toca archivos. | Nadie: el plan es el entregable |
+| `supervised` | Planea, implementa en una rama aislada, corre los comandos del proyecto y revisa. | Una persona, en cada gate |
+| `full` | Lo mismo, de forma autónoma. Lo que necesita decisión va al backlog sin detenerse. | El orquestador; solo para en casos críticos |
+
+No hay tope de archivos por tarea: los cambios grandes se revisan por partes (ADR 0006).
+
+## Instalación
+
+```powershell
+py -3.13 -m venv .venv
+.venv\Scripts\python.exe -m pip install -e ".[dev]"
+```
+
+El lanzador es `orq.cmd` en la raíz del repo, que usa el Python del `.venv`. `orq.exe` de `.venv\Scripts` puede estar
+bloqueado por la política del equipo. También funciona `python -m orquestador`.
+
+Los datos van en `ORQ_HOME`. Por defecto es `%LOCALAPPDATA%\orq` en Windows y `~/.local/share/orq` en Linux/macOS, e
+incluye perfiles, `orq.db`, checkpoints, worktrees, logs de los agentes y ADR por proyecto.
+
+## Uso
+
+```powershell
+.\orq.cmd init C:\ruta\al\proyecto        # interactivo; --yes acepta lo detectado
+.\orq.cmd show --project mi-proyecto
+
+.\orq.cmd task new --project mi-proyecto --mode verify --title "Analizar login" --requirement "..."
+.\orq.cmd run <tarea>
+
+# supervised: la tarea se detiene en cada gate
+.\orq.cmd gate show <tarea>
+.\orq.cmd gate approve <tarea> <hash8>     # o: gate reject <tarea> --reason "..."
+
+# full: el orquestador ejecuta, se aprueba y lanza las tareas derivadas
+.\orq.cmd task new --project mi-proyecto --mode full --title "..." --requirement "..."
+.\orq.cmd auto --project mi-proyecto
+.\orq.cmd backlog list --project mi-proyecto
+.\orq.cmd backlog promote <id> --mode supervised   # o: backlog resolve <id> --note "..."
+
+# Jira (si se conectó en el init)
+.\orq.cmd jira test --project mi-proyecto
+.\orq.cmd jira inbox --project mi-proyecto
+.\orq.cmd jira take PROJ-123 --mode supervised
+
+.\orq.cmd tui                              # panel en vivo (se abre solo en otra terminal)
+.\orq.cmd tui --autostart off              # no abrirlo automáticamente
+.\orq.cmd adr list                         # ADR del diseño del orquestador
+.\orq.cmd adr list --project mi-proyecto   # decisiones del orquestador en ese proyecto
+.\orq.cmd graph                            # grafo en Mermaid
+```
+
+## El TUI
+
+Al usar cualquier comando se abre, una sola vez, una terminal aparte con el panel en vivo: tareas, gates pendientes con
+el comando para aprobarlos, backlog abierto y últimos eventos. Es de solo lectura y se ajusta al alto de la ventana. Se
+desactiva en el init, con `tui --autostart off`, `--no-tui` o `ORQ_NO_TUI=1`.
+
+## Qué pregunta `init`
+
+1. **Proyecto**: nombre y qué es o qué se quiere construir.
+2. **Arquitectura**: monolito, microservicios, microfrontends, fullstack, monorepo, librería, cli, móvil, escritorio,
+   datos-ml, infraestructura, scripts, documentación, nuevo u otro. Se le añaden notas libres, como "hexagonal + CQRS".
+3. **Lenguajes y componentes**: detectados por manifiesto (npm/pnpm/yarn/bun, Python, Gradle, Maven, Go, Rust, .NET,
+   PHP, Ruby, Dart/Flutter, Swift, CMake, Terraform) con sus comandos build, test y lint. Se pueden editar, y en
+   proyectos nuevos se pueden agregar componentes a mano. Los componentes con su propio `.git` se marcan como repos.
+4. **Archivos de convenciones** para los agentes (AGENTS.md, CLAUDE.md, README...).
+5. **Permisos**: perfil estricto, equilibrado o autónomo, más rutas de escritura, protegidas y secretas, comandos
+   permitidos, red y modos permitidos.
+6. **Modelos**: motor (`claude`, o `fake` para ensayos sin costo) y modelo por rol (planificador, implementador, revisor).
+7. **Git**:
+   - Aislamiento: `worktree` (rama `orq/<tarea>`, no toca tu copia de trabajo), `multi_repo` (un worktree por cada repo
+     de componente que toca la tarea) o `in_place`. Si el proyecto no usa git, ofrece inicializarlo.
+   - Si hace commit.
+   - **Si puede subir cambios**: push solo de `orq/<tarea>`, nunca a la rama base; con qué remote y en qué modos. Por
+     omisión no sube.
+8. **Jira**: sitio, correo, variable de entorno del token (el token nunca se guarda), proyectos, JQL de la bandeja,
+   etiqueta para que `auto` tome tickets solo, modo de esos tickets, permiso de escritura (solo leer, comentar, o
+   comentar y mover) y una prueba de conexión opcional.
+9. **TUI**: si se abre solo en otra terminal.
+
+## Diseño
+
+Ver `docs/adr/` (ADR propios del orquestador). En resumen:
+
+- LangGraph orquesta. El estado de cada tarea vive en `checkpoints.sqlite` y los datos de dominio en `orq.db`.
+- Los permisos se aplican en dos capas: las herramientas que recibe el agente y la verificación del diff por el
+  orquestador.
+- Los agentes corren aislados de la configuración personal de Claude: sin hooks, MCP ni skills del usuario (ADR 0010).
+- Git solo lo ejecuta el orquestador. Se commitea exactamente lo revisado; los artefactos de build y pruebas se ignoran.
+- Los ADR pertenecen solo al orquestador: no se leen ni se escriben ADR dentro de los proyectos.
+
+## Pruebas
+
+```powershell
+.venv\Scripts\python.exe -m pytest -q
+```

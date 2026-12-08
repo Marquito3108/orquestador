@@ -1,0 +1,149 @@
+"""Ejecución de agentes. El grafo solo conoce `Runner.run(call) -> dict`; el motor concreto sale del perfil."""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Protocol
+
+from . import paths
+from .errors import ConfigError, OrqError
+from .permissions import ToolGrant
+from .profile import ProjectProfile
+
+FORBIDDEN_FLAGS = ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions")
+
+
+@dataclass
+class AgentCall:
+    role: str  # planner | implementer | reviewer
+    prompt: str
+    system: str
+    cwd: Path
+    grant: ToolGrant
+    model: str
+    schema: dict
+    timeout_s: int = 1200
+    task_id: str = ""
+
+
+@dataclass
+class AgentResult:
+    output: dict
+    cost_usd: float = 0.0
+    raw: str = ""
+
+
+class Runner(Protocol):
+    def run(self, call: AgentCall) -> AgentResult: ...
+
+
+class ClaudeRunner:
+    def __init__(self, executable: str = ""):
+        exe = executable or shutil.which("claude")
+        if not exe:
+            raise ConfigError("no se encontró `claude` en el PATH; instálalo o define models.runner_path en el perfil")
+        self.exe = exe
+
+    def argv(self, call: AgentCall, system_file: Path) -> list[str]:
+        # Aislado de la configuración personal: sin hooks, MCP, skills ni CLAUDE.md del usuario; solo los del proyecto.
+        argv = [self.exe, "-p", "--model", call.model, "--output-format", "json",
+                "--permission-mode", "dontAsk", "--setting-sources", "project", "--strict-mcp-config",
+                "--disable-slash-commands", "--append-system-prompt-file", str(system_file),
+                "--json-schema", json.dumps(call.schema, ensure_ascii=False)]
+        argv += ["--tools", ",".join(call.grant.tools)]
+        if call.grant.allowed:
+            argv += ["--allowedTools", ",".join(call.grant.allowed)]
+        if call.grant.disallowed:
+            argv += ["--disallowedTools", ",".join(call.grant.disallowed)]
+        assert not any(f in argv for f in FORBIDDEN_FLAGS)
+        return argv
+
+    def run(self, call: AgentCall) -> AgentResult:
+        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as f:
+            f.write(call.system)
+            system_file = Path(f.name)
+        try:
+            proc = subprocess.run(self.argv(call, system_file), input=call.prompt, cwd=call.cwd.resolve(), capture_output=True,
+                                  text=True, encoding="utf-8", errors="replace", timeout=call.timeout_s)
+        except subprocess.TimeoutExpired as e:
+            raise OrqError(f"{call.role}: el agente superó {call.timeout_s}s") from e
+        finally:
+            system_file.unlink(missing_ok=True)
+        log = paths.logs_dir() / f"{call.task_id or 'sin-tarea'}-{call.role}.log"
+        log.write_text(proc.stdout + "\n--- stderr ---\n" + proc.stderr, encoding="utf-8")
+        if proc.returncode != 0:
+            raise OrqError(f"{call.role}: claude terminó con código {proc.returncode} (ver {log})")
+        return AgentResult(output=parse_output(proc.stdout), cost_usd=_cost(proc.stdout), raw=proc.stdout)
+
+
+def _cost(stdout: str) -> float:
+    try:
+        return float(json.loads(stdout).get("total_cost_usd") or 0.0)
+    except (json.JSONDecodeError, AttributeError, TypeError, ValueError):
+        return 0.0
+
+
+def parse_output(stdout: str) -> dict:
+    """Salida estructurada de `claude -p --output-format json`: `structured_output`, o el JSON dentro de `result`."""
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError as e:
+        raise OrqError("salida del agente no es JSON") from e
+    if isinstance(data, dict) and isinstance(data.get("structured_output"), dict):
+        return data["structured_output"]
+    text = data.get("result", "") if isinstance(data, dict) else ""
+    m = re.search(r"\{.*\}", text or "", re.S)
+    if not m:
+        raise OrqError("el agente no devolvió el JSON del esquema")
+    try:
+        return json.loads(m.group(0))
+    except json.JSONDecodeError as e:
+        raise OrqError("el JSON del agente es inválido") from e
+
+
+Script = Callable[[AgentCall], dict] | dict
+
+
+@dataclass
+class FakeRunner:
+    """Runner determinista para pruebas y ensayos (`models.runner = "fake"`): no llama a ningún modelo."""
+    scripts: dict[str, Script] = field(default_factory=dict)
+    calls: list[AgentCall] = field(default_factory=list)
+
+    def run(self, call: AgentCall) -> AgentResult:
+        self.calls.append(call)
+        script = self.scripts.get(call.role)
+        if callable(script):
+            return AgentResult(output=script(call))
+        if isinstance(script, dict):
+            return AgentResult(output=script)
+        return AgentResult(output=DEFAULTS[call.role](call))
+
+
+def _fake_plan(call: AgentCall) -> dict:
+    return {"summary": "Plan de ensayo (runner fake)", "steps": ["Crear ORQ_FAKE.md con el requerimiento"],
+            "files": ["ORQ_FAKE.md"], "risk": "low", "questions": [], "assumptions": [], "followups": [],
+            "adr": {"needed": False, "title": "", "context": "", "decision": ""}}
+
+
+def _fake_impl(call: AgentCall) -> dict:
+    (call.cwd / "ORQ_FAKE.md").write_text("Cambio de ensayo generado por el runner fake.\n", encoding="utf-8")
+    return {"summary": "Creado ORQ_FAKE.md", "files": ["ORQ_FAKE.md"]}
+
+
+def _fake_review(call: AgentCall) -> dict:
+    return {"approved": True, "summary": "Sin hallazgos (runner fake)", "findings": []}
+
+
+DEFAULTS = {"planner": _fake_plan, "implementer": _fake_impl, "reviewer": _fake_review}
+
+
+def make_runner(profile: ProjectProfile) -> Runner:
+    if profile.models.runner == "fake":
+        return FakeRunner()
+    return ClaudeRunner(profile.models.runner_path)
