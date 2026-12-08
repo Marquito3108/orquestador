@@ -93,6 +93,50 @@ def check_changes(perms: Permissions, changed: list[str]) -> list[str]:
     return out
 
 
+# El agente corre en la raíz del worktree. Un `npm test` pelado mira el paquete de la raíz, no el del componente.
+_MANAGER_FLAG = {"npm": "--prefix", "pnpm": "--dir", "yarn": "--cwd", "bun": "--cwd"}
+
+
+def scope_command(cmd: str, path: str, manager: str | None = None) -> str | None:
+    """Ancla un comando de gestor a la ruta del componente. None si el comando no es de ese gestor."""
+    parts = cmd.split()
+    if not parts:
+        return None
+    pm = (manager or parts[0]).lower()
+    if pm not in _MANAGER_FLAG or parts[0] != pm:
+        return None
+    path = path.replace("\\", "/").strip("/") or "."
+    if path == "." or _MANAGER_FLAG[pm] in parts:
+        return " ".join(parts)
+    return " ".join([pm, _MANAGER_FLAG[pm], path, *parts[1:]])
+
+
+def agent_commands(profile: ProjectProfile) -> list[str]:
+    """Comandos que el agente puede ejecutar: los del perfil, y en cada componente que no es la raíz la forma
+    `npm --prefix <ruta> ...` (o el flag de su gestor) en vez del comando pelado."""
+    perms = profile.permissions
+    base = [" ".join(c.split()) for c in perms.allowed_commands if command_allowed(perms, c)]
+    subs = [c for c in profile.components if c.path not in (".", "")]
+    if not subs:
+        return base
+    has_root = any(c.path in (".", "") for c in profile.components)
+    out: list[str] = []
+    for cmd in base:
+        pm = cmd.split()[0]
+        already = pm in _MANAGER_FLAG and _MANAGER_FLAG[pm] in cmd.split()
+        if already or pm not in _MANAGER_FLAG or has_root:
+            out.append(cmd)
+        if pm in _MANAGER_FLAG and not already:
+            for comp in subs:
+                mgr = (comp.package_manager or pm).lower()
+                own = {" ".join(v.split()) for _, v in comp.commands.items()}
+                if mgr == pm or cmd in own:
+                    scoped = scope_command(cmd, comp.path, pm)
+                    if scoped:
+                        out.append(scoped)
+    return list(dict.fromkeys(out))
+
+
 def command_allowed(perms: Permissions, cmd: str) -> bool:
     c = " ".join(cmd.split())
     if any(c == d or c.startswith(d + " ") for d in DENIED_COMMANDS):
@@ -134,7 +178,7 @@ def grant_for(role: str, profile: ProjectProfile) -> ToolGrant:
         g.tools += ["Edit", "Write"]
         g.allowed += [_scoped(t, p) for p in perms.write_paths for t in ("Edit", "Write")]
         g.disallowed += [_scoped(t, p) for p in perms.protected_paths + perms.secret_paths for t in ("Edit", "Write")]
-        cmds = [c for c in perms.allowed_commands if command_allowed(perms, c)]
+        cmds = agent_commands(profile)
         if cmds:
             g.tools.append("Bash")
             g.allowed += [f"Bash({c}:*)" if perms.command_prefixes else f"Bash({c})" for c in cmds]

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 
 from .adr import AdrStore
+from .permissions import agent_commands, scope_command
 from .profile import ARCHITECTURES, ProjectProfile
 
 MAX_CONVENTIONS_CHARS = 20_000
@@ -82,7 +83,7 @@ def project_context(profile: ProjectProfile) -> str:
     if p.components:
         lines.append("\n## Componentes")
         for c in p.components:
-            cmds = ", ".join(f"{k}: `{v}`" for k, v in c.commands.items()) or "sin comandos"
+            cmds = ", ".join(f"{k}: `{scope_command(v, c.path, c.package_manager) or v}`" for k, v in c.commands.items()) or "sin comandos"
             fw = f" [{', '.join(c.frameworks)}]" if c.frameworks else ""
             lines.append(f"- {c.name} (`{c.path}`, {c.kind}, {'/'.join(c.languages) or '?'}{fw}) — {cmds}")
     if p.workspace.isolation == "multi_repo":
@@ -94,7 +95,7 @@ def project_context(profile: ProjectProfile) -> str:
               f"- Escritura: {', '.join(perms.write_paths)}",
               f"- Protegido (no se escribe): {', '.join(perms.protected_paths) or '-'}",
               f"- Secreto (no se lee): {', '.join(perms.secret_paths) or '-'}",
-              f"- Comandos permitidos: {', '.join(perms.allowed_commands) or 'ninguno'}"
+              f"- Comandos permitidos: {', '.join(f'`{c}`' for c in agent_commands(p)) or 'ninguno'}"
               + (" (admiten argumentos extra)" if perms.command_prefixes else " (exactos)"),
               f"- Red: {'sí' if perms.network else 'no'}. Git: solo el orquestador."]
     adrs = AdrStore.for_project(p.slug).summary()

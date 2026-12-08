@@ -11,6 +11,7 @@ from orquestador.profile import load_slug
 def test_init_with_defaults(repo):
     (repo / "pyproject.toml").write_text('[project]\nname = "demo"\ndependencies = ["fastapi"]\n', encoding="utf-8")
     profile = run_init(repo, DefaultsAsker({"Motor de agentes": "fake"}), Console(quiet=True))
+    assert profile.name == "proyecto"
     assert profile.architecture == "monolito"
     assert "python" in profile.languages
     assert profile.permissions.modes == ["verify", "supervised", "full"]
@@ -23,7 +24,7 @@ def test_init_custom_answers_and_no_overwrite(repo):
     ask = DefaultsAsker({"Nombre del proyecto": "Mi App", "Arquitectura": "microservicios",
                          "Notas de arquitectura": "hexagonal + CQRS", "Perfil de permisos": "estricto"})
     p = run_init(repo, ask, Console(quiet=True))
-    assert p.slug == "mi-app" and p.architecture_notes == "hexagonal + CQRS"
+    assert p.name == "Mi App" and p.slug == "mi-app" and p.architecture_notes == "hexagonal + CQRS"
     assert p.permissions.modes == ["verify", "supervised"]
     with pytest.raises(OrqError):
         run_init(repo, ask, Console(quiet=True))

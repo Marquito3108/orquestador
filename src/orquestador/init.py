@@ -170,8 +170,8 @@ def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> P
 
     console.rule("[bold]Modelos")
     runner = ask.choice("Motor de agentes", ["claude", "fake"], "claude")
-    for name, desc in MODEL_PRESET_HELP.items():
-        console.print(f"  [cyan]{name}[/]: {desc}")
+    for preset_name, desc in MODEL_PRESET_HELP.items():
+        console.print(f"  [cyan]{preset_name}[/]: {desc}")
     preset = ask.choice("Modelos por rol", list(MODEL_PRESET_HELP), "opusplan")
     if preset == "personalizado":
         roles = (ask.text("Modelo del planificador", "opus"), ask.text("Modelo del implementador", "sonnet"),

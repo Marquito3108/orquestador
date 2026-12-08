@@ -1,7 +1,8 @@
 from pathlib import Path
 
 from orquestador.permissions import check_changes, command_allowed, grant_for, matches
-from orquestador.profile import Permissions, ProjectProfile
+from orquestador.profile import Commands, Component, Permissions, ProjectProfile
+from orquestador.prompts import project_context
 
 
 def test_matches_gitignore_style():
@@ -36,3 +37,21 @@ def test_grants_per_role():
     impl = grant_for("implementer", p)
     assert {"Edit", "Write", "Bash"} <= set(impl.tools)
     assert "Bash(make)" in impl.allowed and "Bash(git:*)" in impl.disallowed
+
+
+def test_grant_scopes_npm_to_each_component_instead_of_the_bare_command():
+    p = ProjectProfile(
+        name="app", slug="app", root=str(Path.cwd()), architecture="fullstack",
+        components=[
+            Component(name="backend", path="backend", package_manager="npm", commands=Commands(test="npm test", build="npm run build")),
+            Component(name="frontend", path="frontend", package_manager="pnpm", commands=Commands(test="pnpm test")),
+        ],
+        permissions=Permissions(allowed_commands=["npm test", "npm run build", "pnpm test", "npm --prefix backend test"]))
+    allowed = grant_for("implementer", p).allowed
+    assert "Bash(npm test)" not in allowed and "Bash(pnpm test)" not in allowed
+    assert "Bash(npm --prefix backend test)" in allowed
+    assert "Bash(npm --prefix backend run build)" in allowed
+    assert "Bash(pnpm --dir frontend test)" in allowed
+    assert "Bash(npm --prefix backend --prefix backend test)" not in allowed
+    text = project_context(p)
+    assert "`npm --prefix backend test`" in text and "`pnpm --dir frontend test`" in text
