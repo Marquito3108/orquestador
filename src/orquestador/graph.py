@@ -37,6 +37,7 @@ from .adr import AdrStore
 from .db import Db
 from .errors import OrqError
 from .jira import JiraClient
+from .owners import WRITERS, needs_ux, owner_of, split
 from .permissions import check_changes, grant_for, matches
 from .profile import Jira, ProjectProfile, slugify
 from .runner import AgentCall, Runner
@@ -55,6 +56,8 @@ class TaskState(TypedDict, total=False):
     commits: list[dict]
     pushed: list[str]
     baseline: dict[str, str]
+    dossier: dict
+    ux: dict | None
     plan: dict
     plan_hash: str
     plan_by: str               # planner · chat (plan dado al crear la tarea) · quien lo editó en el gate
@@ -149,6 +152,13 @@ def build(ctx: Ctx, checkpointer) -> Any:
         db.event(state["task_id"], "isolate", f"{wd.path} ({where})")
         return wd.to_state()
 
+    def explore(state: TaskState) -> dict:
+        """Lee el proyecto una vez. Un plan dado desde el chat no lo necesita, y un revise reutiliza el contexto."""
+        if state.get("given_plan") or state.get("dossier"):
+            return {}
+        out, cost = call(state, "explorer", prompts.explorer_prompt(state["requirement"]), prompts.EXPLORE_SCHEMA)
+        return {"dossier": out, "cost_usd": cost}
+
     def plan(state: TaskState) -> dict:
         """Planifica (Opus en opusplan), replanifica con las observaciones del gate o adopta un plan dado."""
         reset = {"given_plan": None, "plan_feedback": "", "plan_action": ""}
@@ -159,10 +169,18 @@ def build(ctx: Ctx, checkpointer) -> Any:
             db.event(state["task_id"], "plan", f"plan de {by}: " + json.dumps(out, ensure_ascii=False)[:1900])
             return {**reset, "plan": out, "plan_hash": digest(out), "plan_by": by}
         fb = state.get("plan_feedback", "")
-        prompt = (prompts.planner_revision_prompt(state["requirement"], state["mode"], state["plan"], fb) if fb
-                  else prompts.planner_prompt(state["requirement"], state["mode"]))
+        dossier = state.get("dossier") or None
+        prompt = (prompts.planner_revision_prompt(state["requirement"], state["mode"], state["plan"], fb, dossier) if fb
+                  else prompts.planner_prompt(state["requirement"], state["mode"], dossier))
         out, cost = call(state, "planner", prompt, prompts.PLAN_SCHEMA)
         return {**reset, "plan": out, "plan_hash": digest(out), "plan_by": "planner", "cost_usd": cost}
+
+    def ux(state: TaskState) -> dict:
+        """Valida la interfaz del plan. Sin interfaz en el proyecto, no se llama a nadie."""
+        if not needs_ux(p):
+            return {}
+        out, cost = call(state, "ux", prompts.ux_prompt(state["requirement"], state["plan"]), prompts.UX_SCHEMA)
+        return {"ux": out, "cost_usd": cost}
 
     def triage(state: TaskState) -> dict:
         """Solo en full: lo que necesita decisión va al backlog y la tarea sigue; lo crítico se registra y detiene."""
@@ -177,6 +195,11 @@ def build(ctx: Ctx, checkpointer) -> Any:
                     db.resolve_backlog(r["id"], f"plan reemplazado (vuelta {state['plan_rounds']}, {state.get('plan_by')})")
         for reason in crit:
             db.add_backlog(p.slug, tid, "critical", reason, json.dumps(pl, ensure_ascii=False))
+        ux_note = state.get("ux") or {}
+        if ux_note.get("verdict") == "changes_needed":
+            title = "UX pide cambios: " + (ux_note.get("summary") or "revisar la interfaz")
+            if not any(r["kind"] == "decision" and r["title"] == title for r in open_items):
+                db.add_backlog(p.slug, tid, "decision", title)
         asked = {r["title"] for r in open_items if r["kind"] == "question"}
         for q in pl.get("questions", []):
             if q not in asked:
@@ -195,8 +218,12 @@ def build(ctx: Ctx, checkpointer) -> Any:
         if state["mode"] == "full" and not crit:
             return {"detail": "GATE-PLAN aprobado por el orquestador (full)"}
         rounds = state.get("plan_rounds", 0)
+        warns = critical_reasons(state["plan"], p) if not crit else []
+        ux_note = state.get("ux") or {}
+        if ux_note.get("verdict") == "changes_needed":
+            warns.append("UX pide cambios: " + (ux_note.get("summary") or ""))
         decision = interrupt({"gate": "PLAN", "hash": state["plan_hash"], "plan": state["plan"], "critical": crit,
-                              "warnings": critical_reasons(state["plan"], p) if not crit else [],
+                              "warnings": warns, "ux": ux_note or None,
                               "plan_by": state.get("plan_by", "planner"), "round": rounds,
                               "revisions_left": max(p.gates.max_plan_revisions - rounds, 0)})
         kind = decision.get("decision") if isinstance(decision, dict) else None
@@ -215,14 +242,28 @@ def build(ctx: Ctx, checkpointer) -> Any:
         return {"plan_action": "approve", "detail": f"GATE-PLAN aprobado por {decision['by']}"}
 
     def implement(state: TaskState) -> dict:
+        """Cada zona del plan la escribe su agente (código, pruebas, e2e, infra). El orquestador corre los comandos después."""
         wd = _wd(state)
         baseline = state.get("baseline") or ({} if wd.isolated else ws.snapshot(wd.path))
-        _, cost = call(state, "implementer",
-                       prompts.implementer_prompt(state["requirement"], state["plan"], state.get("feedback", "")),
-                       prompts.IMPL_SCHEMA)
+        groups = split(state.get("plan", {}).get("files", []))
+        if not any(groups.values()):
+            groups = {"implementer": []}
+        cost, violations = state.get("cost_usd", 0.0), []
+        for role in WRITERS:
+            if role not in groups or (role != "implementer" and not groups[role]):
+                continue
+            if role == "implementer" and not groups[role] and any(groups[r] for r in WRITERS if r != role):
+                continue
+            before = set(ws.changed_files(wd, baseline, p.workspace.ignore))
+            state = {**state, "cost_usd": cost}
+            _, cost = call(state, role, prompts.writer_prompt(role, state["requirement"], state["plan"], groups[role],
+                                                              state.get("feedback", "")), prompts.IMPL_SCHEMA)
+            for f in ws.changed_files(wd, baseline, p.workspace.ignore):
+                if f not in before and owner_of(f) != role:
+                    violations.append(f"{f}: lo cambió {role} y esa ruta es de {owner_of(f)}")
         changed = ws.changed_files(wd, baseline, p.workspace.ignore)
-        return {"baseline": baseline, "changed": changed, "violations": check_changes(p.permissions, changed),
-                "cost_usd": cost}
+        return {"baseline": baseline, "changed": changed,
+                "violations": violations + check_changes(p.permissions, changed), "cost_usd": cost}
 
     def checks(state: TaskState) -> dict:
         return {"checks": ws.run_checks(p, Path(state["workdir"]), CHECK_KINDS)}
@@ -401,14 +442,17 @@ def build(ctx: Ctx, checkpointer) -> Any:
         return END if state.get("status") == "rejected" else "finalize"
 
     g = StateGraph(TaskState)
-    for name, fn in (("prepare", prepare), ("plan", plan), ("triage", triage), ("gate_plan", gate_plan),
+    for name, fn in (("prepare", prepare), ("explore", explore), ("plan", plan), ("ux", ux), ("triage", triage),
+                     ("gate_plan", gate_plan),
                      ("isolate", isolate), ("implement", implement), ("checks", checks), ("retry_checks", retry_checks), ("review", review),
                      ("retry_review", retry_review), ("escalate", escalate), ("human", human), ("defer", defer),
                      ("gate_close", gate_close), ("finalize", finalize)):
         g.add_node(name, fn)
     g.add_edge(START, "prepare")
-    g.add_edge("prepare", "plan")
-    g.add_edge("plan", "triage")
+    g.add_edge("prepare", "explore")
+    g.add_edge("explore", "plan")
+    g.add_edge("plan", "ux")
+    g.add_edge("ux", "triage")
     g.add_conditional_edges("triage", after_triage, ["finalize", "gate_plan"])
     g.add_conditional_edges("gate_plan", after_gate_plan, ["plan", "isolate", END])
     g.add_edge("isolate", "implement")
@@ -464,6 +508,8 @@ def _invoke(ctx: Ctx, task_id: str, payload: Any) -> dict:
 
 def start(ctx: Ctx, task_id: str) -> dict:
     row = ctx.db.task(task_id)
+    if row["status"] == "failed":
+        return _retry_failed(ctx, task_id, row["detail"])
     if row["status"] != "pending":
         raise OrqError(f"la tarea {task_id} está en {row['status']}: usa `orq gate` para reanudarla")
     if row["mode"] not in ctx.profile.permissions.modes:
@@ -473,6 +519,49 @@ def start(ctx: Ctx, task_id: str) -> dict:
     return _invoke(ctx, task_id, {"task_id": task_id, "mode": row["mode"], "title": row["title"],
                                   "requirement": row["requirement"], "jira_key": row["jira_key"],
                                   "given_plan": given, "plan_by": "chat" if given else "planner", "plan_rounds": 0})
+
+
+def continue_full(ctx: Ctx, task_id: str, decision: dict) -> dict:
+    """full, cuando un gate detiene la tarea: el chat dice por qué, eso queda en el backlog y la tarea sigue.
+
+    No vale en supervised: ahí la decisión es de una persona. El hash se comprueba antes de escribir el backlog."""
+    row = ctx.db.task(task_id)
+    if row["mode"] != "full":
+        raise OrqError(f"`gate continue` solo existe en modo full (la tarea {task_id} es {row['mode']})")
+    if row["status"] != "waiting_gate":
+        raise OrqError(f"la tarea {task_id} no espera ningún gate (estado {row['status']})")
+    reason = str(decision.get("reason") or "").strip()
+    if not reason:
+        raise OrqError("continuar en full exige el motivo (--reason): es lo que queda en el backlog")
+    gate = json.loads(row["pending_gate"] or "{}")
+    if not _hash_ok(decision, gate.get("hash", "")):
+        raise OrqError(f"el hash {decision.get('hash')!r} no es el del GATE-{gate.get('gate')} pendiente "
+                       f"({gate.get('hash', '')[:8]})")
+    evidence = {k: gate[k] for k in ("gate", "critical", "violations", "warnings", "reason", "feedback") if gate.get(k)}
+    ctx.db.add_backlog(row["project"], task_id, "decision", reason, json.dumps(evidence, ensure_ascii=False))
+    return resume(ctx, task_id, {"decision": "approve", "hash": decision["hash"], "by": decision.get("by") or "chat",
+                                 "feedback": reason})
+
+
+def _retry_failed(ctx: Ctx, task_id: str, detail: str) -> dict:
+    """Un fallo (por ejemplo el timeout de un agente) no crea otra tarea: se reanuda el mismo paso y el mismo worktree.
+
+    El worktree y la rama `orq/<tarea>` se conservan, así que el agente ve lo que ya había escrito. El motivo del fallo
+    queda en el backlog."""
+    with _Checkpointer() as cp:
+        graph = build(ctx, cp)
+        snap = graph.get_state({"configurable": {"thread_id": task_id}})
+        nxt = [str(n) for n in (snap.next or ())]
+        if not nxt:
+            raise OrqError(f"la tarea {task_id} falló ({detail}) y no quedó a mitad de un paso: hay que crear otra")
+        ctx.db.add_backlog(ctx.profile.slug, task_id, "decision", f"Reintento tras fallo en {', '.join(nxt)}", detail)
+        ctx.db.set_status(task_id, "running", f"reintento desde {', '.join(nxt)}")
+        try:
+            graph.invoke(None, {"configurable": {"thread_id": task_id}})
+        except OrqError as e:
+            ctx.db.set_status(task_id, "failed", str(e))
+            raise
+        return _sync(ctx, graph, task_id)
 
 
 def resume(ctx: Ctx, task_id: str, decision: dict) -> dict:

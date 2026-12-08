@@ -130,7 +130,7 @@ def grant_for(role: str, profile: ProjectProfile) -> ToolGrant:
     if perms.network:
         g.tools += ["WebFetch", "WebSearch"]
         g.allowed += ["WebFetch", "WebSearch"]
-    if role == "implementer":
+    if role in ("implementer", "tester", "e2e", "devops"):
         g.tools += ["Edit", "Write"]
         g.allowed += [_scoped(t, p) for p in perms.write_paths for t in ("Edit", "Write")]
         g.disallowed += [_scoped(t, p) for p in perms.protected_paths + perms.secret_paths for t in ("Edit", "Write")]

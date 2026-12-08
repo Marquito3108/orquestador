@@ -139,8 +139,13 @@ class Models(_Model):
     # Por omisión "opusplan": Opus piensa (planificador); Sonnet ejecuta (implementador y revisor).
     runner: Literal["claude", "fake"] = "claude"
     runner_path: str = ""  # vacío = buscar en PATH
-    planner: str = "opus"
+    explorer: str = "sonnet"    # lee el proyecto y arma el contexto del plan
+    planner: str = "opus"       # piensa el plan, sin escribir
+    ux: str = "sonnet"          # solo si el proyecto tiene interfaz
     implementer: str = "sonnet"
+    tester: str = "sonnet"      # escribe las pruebas de su zona
+    e2e: str = "sonnet"
+    devops: str = "sonnet"      # solo infraestructura
     reviewer: str = "sonnet"
     timeout_s: int = 1200
 

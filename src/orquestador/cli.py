@@ -16,7 +16,7 @@ from .adr import AdrStore
 from .db import Db
 from .errors import OrqError
 from . import tui
-from .graph import Ctx, autopilot, mermaid, resume, start
+from .graph import Ctx, autopilot, continue_full, mermaid, resume, start
 from .init import DefaultsAsker, RichAsker, run_init
 from .intake import take
 from .jira import JiraClient
@@ -91,6 +91,10 @@ def parser() -> argparse.ArgumentParser:
     gr = gsub.add_parser("reject")
     gr.add_argument("task_id")
     gr.add_argument("--reason", default="rechazado por la persona")
+    gc = gsub.add_parser("continue", help="solo full: el chat anota el motivo en el backlog y la tarea sigue")
+    gc.add_argument("task_id")
+    gc.add_argument("hash")
+    gc.add_argument("--reason", required=True)
     gv = gsub.add_parser("revise", help="GATE-PLAN: el planificador rehace el plan con tus observaciones")
     gv.add_argument("task_id")
     gv.add_argument("hash")
@@ -360,6 +364,10 @@ def _gate(args, db: Db) -> int:
         decision = {"decision": "revise", "hash": args.hash, "by": by, "feedback": args.feedback}
     elif args.gcmd == "edit":
         decision = {"decision": "edit", "hash": args.hash, "by": by, "plan": _read_json(args.plan_file)}
+    elif args.gcmd == "continue":
+        _report(continue_full(_ctx(args.task_id, db), args.task_id,
+                              {"hash": args.hash, "reason": args.reason, "by": f"chat:{by}"}), args.task_id)
+        return 0
     else:
         decision = {"decision": "reject", "hash": "", "by": by, "reason": args.reason}
     _report(resume(_ctx(args.task_id, db), args.task_id, decision), args.task_id)

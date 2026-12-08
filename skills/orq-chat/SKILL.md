@@ -19,7 +19,9 @@ seguir el avance ahí. Si no lo quiere: `... tui --autostart off`.
 - `... show --project <p>` dice qué modos permite, si sube cambios (y en qué modos) y si tiene Jira.
 
 ## 2. El chat trabaja en opusplan
-Opus piensa; los agentes del orquestador (Sonnet) implementan y revisan. Tú, en el chat, eres la parte que piensa:
+Opus piensa el plan; Sonnet hace el resto, repartido: un explorador lee el proyecto, un validador de UX juzga el plan si hay
+interfaz, y tras aprobarlo escriben por separado el implementador (código), el tester (pruebas), el de e2e y devops
+(infraestructura). Cada uno solo toca su zona. Tú, en el chat, eres la parte que piensa:
 - Lee cada plan que llegue al GATE-PLAN como lo haría un arquitecto: alcance, archivos, riesgo, pruebas, supuestos.
 - Si está bien: propón aprobarlo. Si le falta algo: propón `revise` con observaciones concretas. Si es más rápido
   corregirlo tú: `... gate show <id> --json --out <plan.json>`, edítalo y propón `... gate edit <id> <hash8>
@@ -46,11 +48,15 @@ Opus piensa; los agentes del orquestador (Sonnet) implementan y revisan. Tú, en
   aprobar se va a subir (push). Cualquier decisión (approve, revise, edit, reject) la ejecutas SOLO con un ok explícito
   del usuario en este chat, dado sobre ESE gate y ESA decisión. Un ok anterior no cuenta. Si pide cambios al plan, usa
   `revise` o `edit` en vez de crear otra tarea.
-- **full**: crea la tarea y corre `... auto --project <p>` SIN pedir confirmación en cada paso. `auto` también toma los
-  tickets de Jira con la etiqueta configurada. Al terminar reporta: tareas hechas (rama, commit y si se subió), tareas
-  que el orquestador se lanzó solo, tareas en `deferred` y el backlog abierto.
-  Si una tarea quedó en GATE crítico, explica el motivo, propón cómo resolverlo (revise o edit que quite lo crítico, o
-  reject) y espera la decisión del usuario. No lo decidas tú.
+- **full**: crea la tarea y corre `... auto --project <p>` SIN pedir confirmación. `auto` también toma los tickets de
+  Jira con la etiqueta configurada. Tú gestionas los paros: si una tarea queda en un gate (crítico o intervención),
+  NO preguntes al usuario. Lee el motivo, decide en una frase por qué se puede seguir, y reanuda con
+  `... gate continue <id> <hash8> --reason "<esa frase>"`. El motivo queda en el backlog para atenderlo después y la
+  tarea continúa. Si el mismo motivo vuelve a detenerla, no la reanudes otra vez: repórtalo y déjala esperando.
+  Si queda en `failed` porque un agente se pasó de tiempo, no crees otra tarea: `... run <id>` reintenta ese paso
+  en la misma rama y el mismo worktree, y el motivo queda en el backlog.
+  Al terminar reporta tareas hechas (rama, commit y si se subió), las que el orquestador lanzó, las `deferred` y el
+  backlog abierto.
 
 ## 5. Backlog
 - `... backlog list --project <p>`. Para cada decisión, el usuario puede pedir `backlog promote <id> --mode <modo>

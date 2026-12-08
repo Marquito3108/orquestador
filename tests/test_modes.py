@@ -5,7 +5,7 @@ from conftest import plan, writer
 
 from orquestador.adr import AdrStore
 from orquestador.errors import OrqError
-from orquestador.graph import autopilot, resume, start
+from orquestador.graph import autopilot, continue_full, resume, start
 
 
 def approve(res, by="persona"):
@@ -26,7 +26,7 @@ def test_verify_only_analyzes_and_proposes(ctx_factory, repo):
     ctx.db.create_task("V1", "demo", "Analizar", "req", "verify")
     res = start(ctx, "V1")
     assert res["status"] == "done" and res["gate"] is None
-    assert [c.role for c in ctx.runner.calls] == ["planner"]
+    assert [c.role for c in ctx.runner.calls] == ["explorer", "planner"]
     assert not (repo / "nuevo.py").exists()
     assert [r["kind"] for r in ctx.db.backlog("demo")] == ["followup"]  # verify propone; no lanza tareas
     assert ctx.db.pending("demo") == []
@@ -104,6 +104,50 @@ def test_full_defers_instead_of_stopping(ctx_factory):
     res = start(ctx, "F3")
     assert res["status"] == "deferred" and res["gate"] is None
     assert [r["kind"] for r in ctx.db.backlog("demo")] == ["deferred"]
+
+
+def test_full_chat_continues_and_the_reason_goes_to_the_backlog(ctx_factory, repo):
+    ctx = ctx_factory({"planner": plan(risk="high"), "implementer": writer()})
+    ctx.db.create_task("F5", "demo", "t", "req", "full")
+    res = start(ctx, "F5")
+    assert res["status"] == "waiting_gate"
+    res = continue_full(ctx, "F5", {"hash": res["gate"]["hash"][:8], "reason": "el riesgo alto no toca datos", "by": "chat"})
+    assert res["status"] == "done"
+    assert "nuevo.py" in branch_files(repo, "F5")
+    titles = [r["title"] for r in ctx.db.backlog("demo")]
+    assert "plan de riesgo alto" in titles and "el riesgo alto no toca datos" in titles
+
+
+def test_failed_agent_retries_the_same_step_and_keeps_the_worktree(ctx_factory, repo):
+    seen = {"n": 0}
+
+    def impl(call):
+        seen["n"] += 1
+        if seen["n"] == 1:
+            (call.cwd / "parcial.py").write_text("x = 1\n", encoding="utf-8")
+            raise OrqError("implementer: el agente superó 1200s")
+        assert (call.cwd / "parcial.py").read_text(encoding="utf-8") == "x = 1\n"
+        writer()(call)
+        return {"summary": "ok", "files": ["nuevo.py"]}
+
+    ctx = ctx_factory({"planner": plan(), "implementer": impl})
+    ctx.db.create_task("TO", "demo", "t", "req", "full")
+    with pytest.raises(OrqError, match="superó"):
+        start(ctx, "TO")
+    assert ctx.db.task("TO")["status"] == "failed"
+    res = start(ctx, "TO")
+    assert res["status"] == "done" and seen["n"] == 2
+    assert any("Reintento tras fallo" in r["title"] for r in ctx.db.backlog("demo"))
+    assert "parcial.py" in branch_files(repo, "TO") and "nuevo.py" in branch_files(repo, "TO")
+
+
+def test_continue_is_refused_outside_full(ctx_factory):
+    ctx = ctx_factory({"planner": plan()})
+    ctx.db.create_task("F6", "demo", "t", "req", "supervised")
+    res = start(ctx, "F6")
+    with pytest.raises(OrqError, match="solo existe en modo full"):
+        continue_full(ctx, "F6", {"hash": res["gate"]["hash"][:8], "reason": "sigo", "by": "chat"})
+    assert ctx.db.task("F6")["status"] == "waiting_gate" and ctx.db.backlog("demo") == []
 
 
 def test_full_permission_violation_is_critical(ctx_factory):

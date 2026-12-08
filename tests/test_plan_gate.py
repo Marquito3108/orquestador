@@ -70,8 +70,8 @@ def test_m03_opusplan_models_per_role(ctx_factory):
     ctx = ctx_factory({"planner": plan(), "implementer": writer()})
     ctx.db.create_task("M3", "demo", "t", "req", "full")
     assert start(ctx, "M3")["status"] == "done"
-    assert {c.role: c.model for c in ctx.runner.calls} == {"planner": "opus", "implementer": "sonnet",
-                                                           "reviewer": "sonnet"}
+    assert {c.role: c.model for c in ctx.runner.calls} == {"explorer": "sonnet", "planner": "opus",
+                                                           "implementer": "sonnet", "reviewer": "sonnet"}
 
 
 # ---------------------------------------------------------------- rechazar
@@ -82,7 +82,7 @@ def test_r01_reject_plan_creates_nothing(ctx_factory, repo):
     start(ctx, "R1")
     res = resume(ctx, "R1", {"decision": "reject", "hash": "", "by": "persona", "reason": "no es lo que pedí"})
     assert res["status"] == "rejected" and "no es lo que pedí" in res["values"]["detail"]
-    assert roles(ctx) == ["planner"]
+    assert roles(ctx) == ["explorer", "planner"]
     assert branches(repo) == [] and not (paths.worktrees_dir("demo") / "R1").exists()
 
 
@@ -105,8 +105,9 @@ def test_v01_revise_replans_with_feedback(ctx_factory):
     assert res["status"] == "waiting_gate" and res["gate"]["gate"] == "PLAN"
     assert res["gate"]["plan"]["summary"] == "plan dos" and res["gate"]["round"] == 1
     assert res["gate"]["hash"] != first["gate"]["hash"]
-    replan = ctx.runner.calls[1]
-    assert replan.role == "planner" and "plan uno" in replan.prompt and "usa pruebas parametrizadas" in replan.prompt
+    replans = [c for c in ctx.runner.calls if c.role == "planner"]
+    assert "plan uno" in replans[1].prompt and "usa pruebas parametrizadas" in replans[1].prompt
+    assert "Contexto del explorador" in replans[0].prompt
 
 
 def test_v02_approve_revised_plan_is_implemented(ctx_factory):
@@ -136,7 +137,7 @@ def test_v04_revise_requires_feedback(ctx_factory):
     res = start(ctx, "V4")
     with pytest.raises(OrqError, match="observaciones"):
         resume(ctx, "V4", revise(res, "  "))
-    assert ctx.db.task("V4")["status"] == "waiting_gate" and roles(ctx) == ["planner"]
+    assert ctx.db.task("V4")["status"] == "waiting_gate" and roles(ctx) == ["explorer", "planner"]
 
 
 def test_v05_revise_only_on_plan_gate(ctx_factory):
@@ -179,7 +180,7 @@ def test_e01_edit_returns_to_gate_with_new_hash(ctx_factory):
     res = resume(ctx, "E1", edit(first, plan(summary="editado", steps=["paso editado"])))
     assert res["gate"]["gate"] == "PLAN" and res["gate"]["plan"]["summary"] == "editado"
     assert res["gate"]["plan_by"] == "editado por persona" and res["gate"]["hash"] != first["gate"]["hash"]
-    assert roles(ctx) == ["planner"]  # el planificador no se vuelve a llamar
+    assert roles(ctx) == ["explorer", "planner"]  # editar no vuelve a llamar al planificador
 
 
 def test_e02_edited_plan_is_what_gets_implemented(ctx_factory, repo):

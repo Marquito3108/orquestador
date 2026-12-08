@@ -140,7 +140,20 @@ def _fake_review(call: AgentCall) -> dict:
     return {"approved": True, "summary": "Sin hallazgos (runner fake)", "findings": []}
 
 
-DEFAULTS = {"planner": _fake_plan, "implementer": _fake_impl, "reviewer": _fake_review}
+def _fake_explore(call: AgentCall) -> dict:
+    return {"summary": "Contexto de ensayo", "files": [], "notes": []}
+
+
+def _fake_ux(call: AgentCall) -> dict:
+    return {"verdict": "ok", "summary": ""}
+
+
+def _fake_noop(call: AgentCall) -> dict:
+    return {"summary": "sin cambios", "files": []}
+
+
+DEFAULTS = {"explorer": _fake_explore, "planner": _fake_plan, "ux": _fake_ux, "implementer": _fake_impl,
+            "tester": _fake_noop, "e2e": _fake_noop, "devops": _fake_noop, "reviewer": _fake_review}
 
 
 def make_runner(profile: ProjectProfile) -> Runner:

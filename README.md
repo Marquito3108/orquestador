@@ -8,9 +8,15 @@ publicación de cambios y Jira. Después recibe tareas en uno de tres modos.
 |---|---|---|
 | `verify` | Analiza y propone (plan, preguntas, tareas sugeridas, ADR). No toca archivos. | Nadie: el plan es el entregable |
 | `supervised` | Planea, implementa en una rama aislada, corre los comandos del proyecto y revisa. | Una persona, en cada gate |
-| `full` | Lo mismo, de forma autónoma. Lo que necesita decisión va al backlog sin detenerse. | El orquestador; solo para en casos críticos |
+| `full` | Lo mismo, de forma autónoma. Lo que necesita decisión va al backlog sin detenerse. Si un caso crítico lo para, el chat anota el motivo en el backlog y lo reanuda. | El orquestador; el chat reanuda los paros |
 
 No hay tope de archivos por tarea: los cambios grandes se revisan por partes (ADR 0006).
+
+El trabajo se reparte entre agentes. El explorador lee el proyecto, el planificador (Opus) arma el plan y, si hay interfaz,
+un validador de UX lo juzga. Tras aprobarlo, escriben por separado el implementador (código), el tester (pruebas), el de
+e2e y devops (infraestructura): cada uno solo en los archivos de su zona, y el orquestador corre build, test y lint. El
+revisor juzga el diff. En `verify` el flujo termina en el plan; en `supervised` una persona aprueba cada gate; en `full`
+el orquestador sigue y solo se detiene en lo crítico. Si un agente se pasa de tiempo, la tarea queda en `failed` y el mismo `orq run` reintenta ese paso sobre la rama que ya tenía.
 
 ## Instalación
 
