@@ -16,6 +16,19 @@ from .errors import ConfigError
 DEFAULT_IGNORE = ["**/__pycache__/**", "**/*.pyc", "**/.pytest_cache/**", "**/.mypy_cache/**", "**/.ruff_cache/**",
                   "**/.tox/**", "**/node_modules/**", "**/.gradle/**", "**/.DS_Store", "**/Thumbs.db"]
 
+# (planificador, implementador, revisor)
+MODEL_PRESETS = {
+    "opusplan": ("opus", "sonnet", "sonnet"),
+    "opus": ("opus", "opus", "opus"),
+    "sonnet": ("sonnet", "sonnet", "sonnet"),
+}
+MODEL_PRESET_HELP = {
+    "opusplan": "Opus piensa el plan; Sonnet implementa y revisa (recomendado)",
+    "opus": "Opus en todos los roles (más caro)",
+    "sonnet": "Sonnet en todos los roles (más barato)",
+    "personalizado": "elegir el modelo de cada rol",
+}
+
 ARCHITECTURES = {
     "monolito": "Una sola aplicación desplegable",
     "microservicios": "Varios servicios backend independientes",
@@ -123,12 +136,20 @@ class Permissions(_Model):
 
 
 class Models(_Model):
+    # Por omisión "opusplan": Opus piensa (planificador); Sonnet ejecuta (implementador y revisor).
     runner: Literal["claude", "fake"] = "claude"
     runner_path: str = ""  # vacío = buscar en PATH
     planner: str = "opus"
     implementer: str = "sonnet"
-    reviewer: str = "opus"
+    reviewer: str = "sonnet"
     timeout_s: int = 1200
+
+    @property
+    def preset(self) -> str:
+        for name, roles in MODEL_PRESETS.items():
+            if (self.planner, self.implementer, self.reviewer) == roles:
+                return name
+        return "personalizado"
 
 
 class Gates(_Model):
@@ -136,6 +157,7 @@ class Gates(_Model):
     max_retries: int = Field(2, ge=0, le=10)       # vueltas implementador<->revisor antes de escalar
     command_timeout_s: int = 900
     max_auto_tasks: int = Field(10, ge=0, le=100)  # full: tareas que el orquestador puede lanzarse solo por corrida de `orq auto`
+    max_plan_revisions: int = Field(5, ge=0, le=20)  # vueltas de `gate revise|edit` sobre el plan de una tarea
 
 
 class Workspace(_Model):

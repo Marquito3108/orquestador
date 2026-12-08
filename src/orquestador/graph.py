@@ -7,6 +7,11 @@
                backlog sin detenerse; reintentos agotados -> defer (backlog, la tarea queda `deferred`). Solo se detiene
                en casos CRÍTICOS (plan de riesgo alto, rutas protegidas/secretas, violación de permisos).
 
+En el GATE-PLAN la persona (o el chat, con su ok) puede además pedir otro plan con observaciones (`revise`) o
+reemplazarlo por uno editado (`edit`): ambos vuelven a `plan -> triage -> gate_plan` con un hash nuevo, hasta
+`gates.max_plan_revisions` vueltas. Un plan dado desde el chat (`task new --plan-file`) entra por el mismo nodo `plan`
+sin llamar al planificador y pasa por las mismas verificaciones críticas.
+
 Los gates usan `interrupt()`: el proceso termina y la tarea se reanuda con `orq gate approve|reject`, incluso en otra
 sesión, porque el estado vive en el checkpointer SQLite. Una aprobación vale solo para el hash que se mostró. Al reanudar,
 LangGraph re-ejecuta el nodo del gate desde el principio: por eso los nodos con `interrupt()` no tienen efectos
@@ -52,6 +57,11 @@ class TaskState(TypedDict, total=False):
     baseline: dict[str, str]
     plan: dict
     plan_hash: str
+    plan_by: str               # planner · chat (plan dado al crear la tarea) · quien lo editó en el gate
+    given_plan: dict | None    # plan a usar sin llamar al planificador (desde el chat o editado en el gate)
+    plan_feedback: str         # observaciones de `gate revise`: el planificador rehace el plan
+    plan_rounds: int           # vueltas de revisión/edición del plan
+    plan_action: str           # approve · reject · revise · edit (salida del gate del plan)
     critical: list[str]
     changed: list[str]
     violations: list[str]
@@ -94,13 +104,20 @@ def critical_reasons(plan: dict, profile: ProjectProfile) -> list[str]:
     return out
 
 
+PLAN_DECISIONS = ("approve", "reject", "revise", "edit")
+
+
+def _hash_ok(decision: dict, expected_hash: str) -> bool:
+    h = str(decision.get("hash", ""))
+    return len(h) >= 8 and expected_hash.startswith(h)
+
+
 def _decision_ok(decision: Any, expected_hash: str) -> tuple[bool, str]:
     if not isinstance(decision, dict) or not decision.get("by"):
         return False, "decisión inválida"
     if decision.get("decision") != "approve":
         return False, decision.get("reason") or "rechazado"
-    h = str(decision.get("hash", ""))
-    if len(h) < 8 or not expected_hash.startswith(h):
+    if not _hash_ok(decision, expected_hash):
         return False, "el hash no coincide con lo que se mostró (cambió el plan o el diff)"
     return True, "aprobado"
 
@@ -133,8 +150,19 @@ def build(ctx: Ctx, checkpointer) -> Any:
         return wd.to_state()
 
     def plan(state: TaskState) -> dict:
-        out, cost = call(state, "planner", prompts.planner_prompt(state["requirement"], state["mode"]), prompts.PLAN_SCHEMA)
-        return {"plan": out, "plan_hash": digest(out), "cost_usd": cost}
+        """Planifica (Opus en opusplan), replanifica con las observaciones del gate o adopta un plan dado."""
+        reset = {"given_plan": None, "plan_feedback": "", "plan_action": ""}
+        given = state.get("given_plan")
+        if given:
+            out = prompts.normalize_plan(given)
+            by = state.get("plan_by") or "chat"
+            db.event(state["task_id"], "plan", f"plan de {by}: " + json.dumps(out, ensure_ascii=False)[:1900])
+            return {**reset, "plan": out, "plan_hash": digest(out), "plan_by": by}
+        fb = state.get("plan_feedback", "")
+        prompt = (prompts.planner_revision_prompt(state["requirement"], state["mode"], state["plan"], fb) if fb
+                  else prompts.planner_prompt(state["requirement"], state["mode"]))
+        out, cost = call(state, "planner", prompt, prompts.PLAN_SCHEMA)
+        return {**reset, "plan": out, "plan_hash": digest(out), "plan_by": "planner", "cost_usd": cost}
 
     def triage(state: TaskState) -> dict:
         """Solo en full: lo que necesita decisión va al backlog y la tarea sigue; lo crítico se registra y detiene."""
@@ -142,13 +170,20 @@ def build(ctx: Ctx, checkpointer) -> Any:
             return {"critical": []}
         pl, tid = state["plan"], state["task_id"]
         crit = critical_reasons(pl, p)
+        open_items = [r for r in db.backlog(p.slug) if r["task_id"] == tid]
+        if state.get("plan_rounds"):  # plan nuevo tras revise/edit: lo crítico del plan anterior ya no aplica
+            for r in open_items:
+                if r["kind"] == "critical":
+                    db.resolve_backlog(r["id"], f"plan reemplazado (vuelta {state['plan_rounds']}, {state.get('plan_by')})")
         for reason in crit:
             db.add_backlog(p.slug, tid, "critical", reason, json.dumps(pl, ensure_ascii=False))
+        asked = {r["title"] for r in open_items if r["kind"] == "question"}
         for q in pl.get("questions", []):
-            db.add_backlog(p.slug, tid, "question", q, "Supuestos aplicados: " + "; ".join(pl.get("assumptions", [])))
+            if q not in asked:
+                db.add_backlog(p.slug, tid, "question", q, "Supuestos aplicados: " + "; ".join(pl.get("assumptions", [])))
         upd: dict = {"critical": crit}
         adr = pl.get("adr", {})
-        if adr.get("needed") and adr.get("title"):
+        if adr.get("needed") and adr.get("title") and not state.get("adr"):
             rec = AdrStore.for_project(p.slug).create(adr["title"], adr.get("context", ""), adr.get("decision", ""),
                                                       origin=f"tarea {tid} (full)")
             db.add_backlog(p.slug, tid, "decision", f"Revisar ADR {rec.number:04d}: {adr['title']}", str(rec.path))
@@ -159,12 +194,25 @@ def build(ctx: Ctx, checkpointer) -> Any:
         crit = state.get("critical", [])
         if state["mode"] == "full" and not crit:
             return {"detail": "GATE-PLAN aprobado por el orquestador (full)"}
+        rounds = state.get("plan_rounds", 0)
         decision = interrupt({"gate": "PLAN", "hash": state["plan_hash"], "plan": state["plan"], "critical": crit,
-                              "warnings": critical_reasons(state["plan"], p) if not crit else []})
+                              "warnings": critical_reasons(state["plan"], p) if not crit else [],
+                              "plan_by": state.get("plan_by", "planner"), "round": rounds,
+                              "revisions_left": max(p.gates.max_plan_revisions - rounds, 0)})
+        kind = decision.get("decision") if isinstance(decision, dict) else None
+        if kind in ("revise", "edit") and decision.get("by") and _hash_ok(decision, state["plan_hash"]):
+            if rounds >= p.gates.max_plan_revisions:
+                return {"status": "rejected", "plan_action": "reject",
+                        "detail": f"GATE-PLAN: se agotaron las {p.gates.max_plan_revisions} revisiones del plan"}
+            if kind == "revise":
+                return {"plan_action": "revise", "plan_rounds": rounds + 1, "plan_feedback": decision["feedback"],
+                        "detail": f"GATE-PLAN: {decision['by']} pidió rehacer el plan"}
+            return {"plan_action": "edit", "plan_rounds": rounds + 1, "given_plan": decision["plan"],
+                    "plan_by": f"editado por {decision['by']}", "detail": f"GATE-PLAN: plan editado por {decision['by']}"}
         ok, why = _decision_ok(decision, state["plan_hash"])
         if not ok:
-            return {"status": "rejected", "detail": f"GATE-PLAN: {why}"}
-        return {"detail": f"GATE-PLAN aprobado por {decision['by']}"}
+            return {"status": "rejected", "plan_action": "reject", "detail": f"GATE-PLAN: {why}"}
+        return {"plan_action": "approve", "detail": f"GATE-PLAN aprobado por {decision['by']}"}
 
     def implement(state: TaskState) -> dict:
         wd = _wd(state)
@@ -326,7 +374,9 @@ def build(ctx: Ctx, checkpointer) -> Any:
         return "finalize" if state["mode"] == "verify" else "gate_plan"
 
     def after_gate_plan(state: TaskState) -> str:
-        return END if state.get("status") == "rejected" else "isolate"
+        if state.get("status") == "rejected":
+            return END
+        return "plan" if state.get("plan_action") in ("revise", "edit") else "isolate"
 
     def after_implement(state: TaskState) -> str:
         if state.get("violations"):
@@ -360,7 +410,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
     g.add_edge("prepare", "plan")
     g.add_edge("plan", "triage")
     g.add_conditional_edges("triage", after_triage, ["finalize", "gate_plan"])
-    g.add_conditional_edges("gate_plan", after_gate_plan, ["isolate", END])
+    g.add_conditional_edges("gate_plan", after_gate_plan, ["plan", "isolate", END])
     g.add_edge("isolate", "implement")
     g.add_conditional_edges("implement", after_implement, ["escalate", "human", "checks"])
     g.add_conditional_edges("checks", after_checks, ["review", "retry_checks"])
@@ -419,15 +469,34 @@ def start(ctx: Ctx, task_id: str) -> dict:
     if row["mode"] not in ctx.profile.permissions.modes:
         raise OrqError(f"el proyecto {ctx.profile.slug} no permite el modo {row['mode']}")
     ctx.db.set_status(task_id, "running")
+    given = json.loads(row["plan"]) if row["plan"] else None
     return _invoke(ctx, task_id, {"task_id": task_id, "mode": row["mode"], "title": row["title"],
-                                  "requirement": row["requirement"], "jira_key": row["jira_key"]})
+                                  "requirement": row["requirement"], "jira_key": row["jira_key"],
+                                  "given_plan": given, "plan_by": "chat" if given else "planner", "plan_rounds": 0})
 
 
 def resume(ctx: Ctx, task_id: str, decision: dict) -> dict:
+    """Reanuda un gate. Una decisión mal formada o sobre un hash viejo se rechaza ANTES de tocar la tarea: el gate sigue
+    pendiente y se puede volver a decidir."""
     row = ctx.db.task(task_id)
     if row["status"] != "waiting_gate":
         raise OrqError(f"la tarea {task_id} no espera ningún gate (estado {row['status']})")
-    ctx.db.event(task_id, "decision", json.dumps({k: v for k, v in decision.items() if k != "feedback"}))
+    gate = json.loads(row["pending_gate"] or "{}")
+    kind = decision.get("decision")
+    if kind not in PLAN_DECISIONS:
+        raise OrqError(f"decisión desconocida: {kind}")
+    if kind in ("revise", "edit") and gate.get("gate") != "PLAN":
+        raise OrqError(f"`{kind}` solo aplica al GATE-PLAN (este es GATE-{gate.get('gate')})")
+    if kind != "reject" and not _hash_ok(decision, gate.get("hash", "")):
+        raise OrqError(f"el hash {decision.get('hash')!r} no es el del GATE-{gate.get('gate')} pendiente "
+                       f"({gate.get('hash', '')[:8]}): revisa `orq gate show {task_id}`")
+    if kind == "revise" and not str(decision.get("feedback", "")).strip():
+        raise OrqError("`revise` necesita observaciones (--feedback)")
+    if kind == "edit":
+        decision = {**decision, "plan": prompts.normalize_plan(decision.get("plan"))}
+    ctx.db.event(task_id, "decision", json.dumps({k: v for k, v in decision.items() if k not in ("feedback", "plan")},
+                                                 ensure_ascii=False)
+                 + (f" · observaciones: {decision['feedback']}" if decision.get("feedback") else ""))
     return _invoke(ctx, task_id, Command(resume=decision))
 
 

@@ -1,8 +1,10 @@
 import subprocess
 
+import pytest
 from conftest import plan, writer
 
 from orquestador.adr import AdrStore
+from orquestador.errors import OrqError
 from orquestador.graph import autopilot, resume, start
 
 
@@ -47,12 +49,14 @@ def test_supervised_waits_for_human_at_every_gate(ctx_factory, repo):
     assert not (repo / "nuevo.py").exists()  # el checkout del usuario no se toca
 
 
-def test_supervised_rejects_stale_hash(ctx_factory):
+def test_supervised_stale_hash_is_refused_and_gate_stays(ctx_factory):
     ctx = ctx_factory({"planner": plan(), "implementer": writer()})
     ctx.db.create_task("S2", "demo", "t", "req", "supervised")
-    start(ctx, "S2")
-    res = resume(ctx, "S2", {"decision": "approve", "hash": "deadbeef", "by": "p"})
-    assert res["status"] == "rejected"
+    res = start(ctx, "S2")
+    with pytest.raises(OrqError, match="no es el del GATE-PLAN"):
+        resume(ctx, "S2", {"decision": "approve", "hash": "deadbeef", "by": "p"})
+    assert ctx.db.task("S2")["status"] == "waiting_gate"
+    assert resume(ctx, "S2", approve(res))["gate"]["gate"] == "CIERRE"
 
 
 def test_supervised_exhausted_retries_go_to_human(ctx_factory):

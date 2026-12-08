@@ -20,6 +20,7 @@ from .graph import Ctx, autopilot, mermaid, resume, start
 from .init import DefaultsAsker, RichAsker, run_init
 from .intake import take
 from .jira import JiraClient
+from .prompts import normalize_plan
 from .runner import make_runner
 
 console = Console()
@@ -49,6 +50,9 @@ def parser() -> argparse.ArgumentParser:
     g.add_argument("--requirement")
     g.add_argument("--file", type=Path)
     tn.add_argument("--id")
+    tn.add_argument("--plan-file", type=Path,
+                    help="plan JSON ya pensado (p. ej. por Opus en el chat): no se llama al planificador; pasa igual por "
+                         "las verificaciones críticas y, en supervised, por el GATE-PLAN")
     tl = tsub.add_parser("list")
     tl.add_argument("--project")
     te = tsub.add_parser("events")
@@ -78,6 +82,8 @@ def parser() -> argparse.ArgumentParser:
     gsub = gt.add_subparsers(dest="gcmd", required=True)
     gs = gsub.add_parser("show")
     gs.add_argument("task_id")
+    gs.add_argument("--json", action="store_true", help="imprime solo el plan en JSON (para editarlo y usar `gate edit`)")
+    gs.add_argument("--out", type=Path, help="con --json: escribe el plan en este archivo (UTF-8)")
     ga = gsub.add_parser("approve")
     ga.add_argument("task_id")
     ga.add_argument("hash", help="primeros 8+ caracteres del hash mostrado")
@@ -85,6 +91,14 @@ def parser() -> argparse.ArgumentParser:
     gr = gsub.add_parser("reject")
     gr.add_argument("task_id")
     gr.add_argument("--reason", default="rechazado por la persona")
+    gv = gsub.add_parser("revise", help="GATE-PLAN: el planificador rehace el plan con tus observaciones")
+    gv.add_argument("task_id")
+    gv.add_argument("hash")
+    gv.add_argument("--feedback", required=True)
+    ge = gsub.add_parser("edit", help="GATE-PLAN: reemplaza el plan por uno editado; vuelve al gate con hash nuevo")
+    ge.add_argument("task_id")
+    ge.add_argument("hash")
+    ge.add_argument("--plan-file", type=Path, required=True)
 
     a = sub.add_parser("adr", help="ADR del orquestador")
     asub = a.add_subparsers(dest="acmd", required=True)
@@ -137,7 +151,12 @@ def _report(res: dict, task_id: str) -> None:
         gate = res["gate"]
         console.print(f"[yellow]⏸ GATE-{gate['gate']}[/] pendiente en {task_id} — hash [bold]{gate['hash'][:8]}[/]")
         _print_gate(gate)
-        console.print(f"Aprobar: orq gate approve {task_id} {gate['hash'][:8]}   ·   Rechazar: orq gate reject {task_id}")
+        h = gate["hash"][:8]
+        console.print(f"Aprobar: orq gate approve {task_id} {h}   ·   Rechazar: orq gate reject {task_id}")
+        if gate["gate"] == "PLAN":
+            console.print(f"Otro plan: orq gate revise {task_id} {h} --feedback \"...\"   ·   "
+                          f"Editarlo: orq gate show {task_id} --json --out plan.json; "
+                          f"orq gate edit {task_id} {h} --plan-file plan.json")
         return
     color = {"done": "green", "deferred": "yellow"}.get(res["status"], "red")
     console.print(f"[{color}]{res['status']}[/] {task_id}: {v.get('detail', '')}")
@@ -171,6 +190,9 @@ def _print_plan(plan: dict) -> None:
 
 def _print_gate(gate: dict) -> None:
     if gate.get("plan"):
+        if gate.get("plan_by", "planner") != "planner" or gate.get("round"):
+            console.print(f"  [dim]plan de {gate.get('plan_by')} · vuelta {gate.get('round', 0)} · "
+                          f"quedan {gate.get('revisions_left')} revisiones[/]")
         _print_plan(gate["plan"])
     for w in gate.get("critical", []):
         console.print(f"  [bold red]CRÍTICO: {w}[/]")
@@ -199,7 +221,8 @@ def _show_profile(p: prof.ProjectProfile) -> None:
     console.print(f"Permisos ({perms.profile}): modos {', '.join(perms.modes)}; git {perms.git}; red {perms.network}")
     console.print(f"  escritura {perms.write_paths}\n  protegido {perms.protected_paths}\n  secreto {perms.secret_paths}")
     console.print(f"  comandos {perms.allowed_commands} ({'con argumentos' if perms.command_prefixes else 'exactos'})")
-    console.print(f"Modelos: {p.models.runner} · plan {p.models.planner} · impl {p.models.implementer} · rev {p.models.reviewer}")
+    console.print(f"Modelos ({p.models.preset}): {p.models.runner} · plan {p.models.planner} · "
+                  f"impl {p.models.implementer} · rev {p.models.reviewer}")
     console.print(f"Límites: reintentos {p.gates.max_retries} · tareas automáticas por corrida {p.gates.max_auto_tasks} "
                   f"· timeout de comandos {p.gates.command_timeout_s}s")
     push = (f"sube a {p.workspace.remote} en {', '.join(perms.push_modes)}" if perms.git == "push_branch"
@@ -216,7 +239,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     if getattr(args, "home", None):
         os.environ["ORQ_HOME"] = args.home
-    if args.cmd not in NO_AUTOSTART and not args.no_tui:
+    machine_output = getattr(args, "json", False) and not getattr(args, "out", None)
+    if args.cmd not in NO_AUTOSTART and not args.no_tui and not machine_output:
         if tui.ensure_running() == "abierto":
             console.print("[dim]TUI abierto en otra terminal (python -m orquestador tui --autostart off para no abrirlo solo)[/]")
     db = Db()
@@ -293,9 +317,10 @@ def _task(args, db: Db) -> int:
         if args.mode not in p.permissions.modes:
             raise OrqError(f"el proyecto {p.slug} no permite el modo {args.mode} (permitidos: {', '.join(p.permissions.modes)})")
         req = args.file.read_text(encoding="utf-8") if args.file else args.requirement
+        plan = normalize_plan(_read_json(args.plan_file)) if args.plan_file else None
         task_id = args.id or f"T-{datetime.now():%Y%m%d-%H%M%S}-{prof.slugify(args.title)[:20]}"
         db.upsert_project(p.slug, p.name, p.root, str(prof.paths.profile_path(p.slug)))
-        db.create_task(task_id, p.slug, args.title, req, args.mode)
+        db.create_task(task_id, p.slug, args.title, req, args.mode, plan=plan)
         console.print(f"Tarea [bold]{task_id}[/] creada ({p.slug}, {args.mode}). Ejecuta: orq run {task_id}")
     elif args.tcmd == "list":
         t = Table("Tarea", "Proyecto", "Modo", "Estado", "Detalle")
@@ -315,14 +340,42 @@ def _gate(args, db: Db) -> int:
             console.print(f"{args.task_id} no espera ningún gate (estado {row['status']})")
             return 0
         gate = json.loads(row["pending_gate"])
+        if args.json:
+            if not gate.get("plan"):
+                raise OrqError(f"GATE-{gate['gate']} no tiene plan que editar")
+            text = json.dumps(gate["plan"], ensure_ascii=False, indent=2)
+            if args.out:
+                args.out.write_text(text + "\n", encoding="utf-8")
+                console.print(f"Plan de {args.task_id} en {args.out} (hash {gate['hash'][:8]})")
+            else:
+                print(text)
+            return 0
         console.print(f"GATE-{gate['gate']} — hash [bold]{gate['hash'][:8]}[/]")
         _print_gate(gate)
         return 0
     by = getpass.getuser()
-    decision = ({"decision": "approve", "hash": args.hash, "by": by, "feedback": args.feedback}
-                if args.gcmd == "approve" else {"decision": "reject", "hash": "", "by": by, "reason": args.reason})
+    if args.gcmd == "approve":
+        decision = {"decision": "approve", "hash": args.hash, "by": by, "feedback": args.feedback}
+    elif args.gcmd == "revise":
+        decision = {"decision": "revise", "hash": args.hash, "by": by, "feedback": args.feedback}
+    elif args.gcmd == "edit":
+        decision = {"decision": "edit", "hash": args.hash, "by": by, "plan": _read_json(args.plan_file)}
+    else:
+        decision = {"decision": "reject", "hash": "", "by": by, "reason": args.reason}
     _report(resume(_ctx(args.task_id, db), args.task_id, decision), args.task_id)
     return 0
+
+
+def _read_json(path: Path) -> object:
+    try:
+        raw = path.read_bytes()
+        # `>` en Windows PowerShell 5 escribe UTF-16 con BOM
+        text = raw.decode("utf-16") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else raw.decode("utf-8-sig")
+        return json.loads(text)
+    except (OSError, UnicodeDecodeError) as e:
+        raise OrqError(f"no se pudo leer {path}: {e}") from e
+    except json.JSONDecodeError as e:
+        raise OrqError(f"{path} no es JSON válido: {e}") from e
 
 
 def _print_backlog(rows) -> None:

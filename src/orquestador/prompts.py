@@ -126,6 +126,58 @@ def planner_prompt(requirement: str, mode: str) -> str:
     return f"{_req(requirement)}\n\n{MODE_RULES[mode]}\n\nProduce el plan."
 
 
+def planner_revision_prompt(requirement: str, mode: str, previous: dict, feedback: str) -> str:
+    return (f"{_req(requirement)}\n\n{MODE_RULES[mode]}\n\n## Plan anterior (no aprobado)\n"
+            f"{json.dumps(previous, ensure_ascii=False, indent=2)}\n\n## Observaciones de quien revisó el plan\n<<<\n"
+            f"{feedback}\n>>>\nRehaz el plan atendiendo TODAS las observaciones. Si alguna contradice el requerimiento o los "
+            "permisos del proyecto, no la apliques y explícalo en `questions`.")
+
+
+def normalize_plan(plan: object) -> dict:
+    """Valida un plan que no viene del planificador (editado en el gate o escrito desde el chat) contra PLAN_SCHEMA.
+
+    Completa los campos opcionales y rechaza lo que el grafo no podría usar con seguridad: rutas absolutas o con `..`.
+    """
+    from .errors import OrqError
+
+    if not isinstance(plan, dict):
+        raise OrqError("el plan debe ser un objeto JSON")
+    unknown = set(plan) - set(PLAN_SCHEMA["properties"])
+    if unknown:
+        raise OrqError(f"el plan tiene campos desconocidos: {', '.join(sorted(unknown))}")
+
+    def strings(key: str, required: bool = False) -> list[str]:
+        v = plan.get(key, [])
+        if not isinstance(v, list) or not all(isinstance(x, str) and x.strip() for x in v):
+            raise OrqError(f"`{key}` debe ser una lista de textos")
+        if required and not v:
+            raise OrqError(f"`{key}` no puede estar vacío")
+        return [x.strip() for x in v]
+
+    summary = plan.get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        raise OrqError("`summary` es obligatorio")
+    risk = plan.get("risk")
+    if risk not in ("low", "medium", "high"):
+        raise OrqError("`risk` debe ser low, medium o high")
+    files = [f.replace("\\", "/") for f in strings("files")]
+    for f in files:
+        if f.startswith("/") or ":" in f or ".." in f.split("/"):
+            raise OrqError(f"ruta inválida en `files` (debe ser relativa al proyecto): {f}")
+    followups = plan.get("followups", [])
+    if not isinstance(followups, list) or not all(isinstance(f, dict) and isinstance(f.get("title"), str) for f in followups):
+        raise OrqError("`followups` debe ser una lista de objetos con `title`")
+    adr = plan.get("adr") or {}
+    if not isinstance(adr, dict):
+        raise OrqError("`adr` debe ser un objeto")
+    return {"summary": summary.strip(), "steps": strings("steps", required=True), "files": files, "risk": risk,
+            "questions": strings("questions"), "assumptions": strings("assumptions"),
+            "followups": [{"title": f["title"], "requirement": str(f.get("requirement", "")),
+                           "needs_decision": bool(f.get("needs_decision", True))} for f in followups],
+            "adr": {"needed": bool(adr.get("needed")), "title": str(adr.get("title", "")),
+                    "context": str(adr.get("context", "")), "decision": str(adr.get("decision", ""))}}
+
+
 def implementer_prompt(requirement: str, plan: dict, feedback: str = "") -> str:
     fb = f"\n\n## Corrige lo siguiente de la vuelta anterior\n{feedback}" if feedback else ""
     return (f"{_req(requirement)}\n\n## Plan aprobado\n{json.dumps(plan, ensure_ascii=False, indent=2)}{fb}\n\n"

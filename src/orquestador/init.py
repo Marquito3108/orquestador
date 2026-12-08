@@ -16,8 +16,8 @@ from .detect import Detection, detect
 from .errors import OrqError
 from .jira import JiraClient
 from .permissions import PROFILE_HELP, defaults
-from .profile import (ARCHITECTURES, MODE_HELP, MODES, PERMISSION_PROFILES, Commands, Component, Jira, Models,
-                      Permissions, ProjectProfile, Workspace, save, slugify)
+from .profile import (ARCHITECTURES, MODE_HELP, MODEL_PRESET_HELP, MODEL_PRESETS, MODES, PERMISSION_PROFILES, Commands,
+                      Component, Jira, Models, Permissions, ProjectProfile, Workspace, save, slugify)
 from .tui import save_settings, settings
 
 
@@ -170,10 +170,15 @@ def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> P
 
     console.rule("[bold]Modelos")
     runner = ask.choice("Motor de agentes", ["claude", "fake"], "claude")
-    models = Models(runner=runner,  # type: ignore[arg-type]
-                    planner=ask.text("Modelo del planificador", "opus"),
-                    implementer=ask.text("Modelo del implementador", "sonnet"),
-                    reviewer=ask.text("Modelo del revisor", "opus"))
+    for name, desc in MODEL_PRESET_HELP.items():
+        console.print(f"  [cyan]{name}[/]: {desc}")
+    preset = ask.choice("Modelos por rol", list(MODEL_PRESET_HELP), "opusplan")
+    if preset == "personalizado":
+        roles = (ask.text("Modelo del planificador", "opus"), ask.text("Modelo del implementador", "sonnet"),
+                 ask.text("Modelo del revisor", "sonnet"))
+    else:
+        roles = MODEL_PRESETS[preset]
+    models = Models(runner=runner, planner=roles[0], implementer=roles[1], reviewer=roles[2])  # type: ignore[arg-type]
 
     workspace, perms = _ask_git(ask, console, det, root, components, perms)
     jira = _ask_jira(ask, console, slug)

@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     pending_gate TEXT,
     parent TEXT,
     jira_key TEXT,
+    plan TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -53,6 +54,7 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_task ON events(task_id);
 """
+ADDED_TASK_COLUMNS = {"plan": "TEXT"}  # plan dado desde el chat (JSON); el planificador no se llama
 TERMINAL = ("done", "deferred", "rejected", "aborted", "failed")
 # question = pregunta abierta del plan · decision = requiere decidir (ADR, alcance) · deferred = tarea que full no pudo cerrar
 # followup = trabajo detectado fuera del alcance que requiere decisión · critical = motivo por el que full se detuvo
@@ -70,6 +72,15 @@ class Db:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Columnas agregadas después de la primera versión: las bases existentes se actualizan al abrirlas."""
+        have = {r["name"] for r in self.conn.execute("PRAGMA table_info(tasks)")}
+        with self.conn:
+            for col, ddl in ADDED_TASK_COLUMNS.items():
+                if col not in have:
+                    self.conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} {ddl}")
 
     def close(self) -> None:
         self.conn.close()
@@ -89,15 +100,17 @@ class Db:
 
     # tareas
     def create_task(self, task_id: str, project: str, title: str, requirement: str, mode: str,
-                    parent: str | None = None, jira_key: str | None = None) -> None:
+                    parent: str | None = None, jira_key: str | None = None, plan: dict | None = None) -> None:
         if self.task(task_id, required=False):
             raise OrqError(f"ya existe la tarea {task_id}")
         t = now()
         with self.conn:
-            self.conn.execute("INSERT INTO tasks(id, project, title, requirement, mode, parent, jira_key, created_at, "
-                              "updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                              (task_id, project, title, requirement, mode, parent, jira_key, t, t))
-        self.event(task_id, "created", f"modo {mode}" + (f", lanzada por {parent}" if parent else ""))
+            self.conn.execute("INSERT INTO tasks(id, project, title, requirement, mode, parent, jira_key, plan, "
+                              "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                              (task_id, project, title, requirement, mode, parent, jira_key,
+                               json.dumps(plan, ensure_ascii=False) if plan else None, t, t))
+        self.event(task_id, "created", f"modo {mode}" + (f", lanzada por {parent}" if parent else "")
+                   + (", con plan del chat" if plan else ""))
 
     def task_for_jira(self, project: str, key: str) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM tasks WHERE project = ? AND jira_key = ? ORDER BY created_at DESC",

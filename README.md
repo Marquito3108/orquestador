@@ -38,6 +38,14 @@ incluye perfiles, `orq.db`, checkpoints, worktrees, logs de los agentes y ADR po
 .\orq.cmd gate show <tarea>
 .\orq.cmd gate approve <tarea> <hash8>     # o: gate reject <tarea> --reason "..."
 
+# en el GATE-PLAN también se puede pedir otro plan o editarlo (vuelve al gate con hash nuevo)
+.\orq.cmd gate revise <tarea> <hash8> --feedback "..."
+.\orq.cmd gate show <tarea> --json --out plan.json
+.\orq.cmd gate edit <tarea> <hash8> --plan-file plan.json
+
+# plan pensado en el chat: no se llama al planificador; pasa por las mismas verificaciones
+.\orq.cmd task new --project mi-proyecto --mode supervised --title "..." --requirement "..." --plan-file plan.json
+
 # full: el orquestador ejecuta, se aprueba y lanza las tareas derivadas
 .\orq.cmd task new --project mi-proyecto --mode full --title "..." --requirement "..."
 .\orq.cmd auto --project mi-proyecto
@@ -73,7 +81,8 @@ desactiva en el init, con `tui --autostart off`, `--no-tui` o `ORQ_NO_TUI=1`.
 4. **Archivos de convenciones** para los agentes (AGENTS.md, CLAUDE.md, README...).
 5. **Permisos**: perfil estricto, equilibrado o autónomo, más rutas de escritura, protegidas y secretas, comandos
    permitidos, red y modos permitidos.
-6. **Modelos**: motor (`claude`, o `fake` para ensayos sin costo) y modelo por rol (planificador, implementador, revisor).
+6. **Modelos**: motor (`claude`, o `fake` para ensayos sin costo) y preset por rol. Por omisión `opusplan`: Opus
+   planea; Sonnet implementa y revisa. También `opus`, `sonnet` o `personalizado`.
 7. **Git**:
    - Aislamiento: `worktree` (rama `orq/<tarea>`, no toca tu copia de trabajo), `multi_repo` (un worktree por cada repo
      de componente que toca la tarea) o `in_place`. Si el proyecto no usa git, ofrece inicializarlo.
@@ -101,3 +110,5 @@ Ver `docs/adr/` (ADR propios del orquestador). En resumen:
 ```powershell
 .venv\Scripts\python.exe -m pytest -q
 ```
+
+Matrices de pruebas en `docs/pruebas/`.
