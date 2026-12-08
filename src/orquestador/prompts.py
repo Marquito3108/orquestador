@@ -52,6 +52,12 @@ REVIEW_SCHEMA = {
     },
 }
 
+WRITER_ROLES = ("implementer", "tester", "e2e", "devops")
+EXACT_COMMANDS = (
+    "Ejecuta solo los comandos permitidos, tal cual están escritos. Si uno se niega, no pruebes variantes "
+    "(cd, &&, npx, rutas o un archivo extra): repórtalo en el resumen."
+)
+
 ROLE_INTRO = {
     "explorer": "Eres el EXPLORADOR. Solo lees. Localiza en el proyecto lo que el planificador necesita: archivos "
                 "relevantes, convenciones reales y riesgos. No propongas el plan ni modifiques nada.",
@@ -122,7 +128,8 @@ def _conventions(profile: ProjectProfile) -> str:
 
 
 def system_prompt(role: str, profile: ProjectProfile) -> str:
-    return ROLE_INTRO[role] + "\n\n" + project_context(profile) + "\n\nResponde SOLO con el JSON del esquema."
+    rule = f"\n\n{EXACT_COMMANDS}" if role in WRITER_ROLES and not profile.permissions.command_prefixes else ""
+    return ROLE_INTRO[role] + rule + "\n\n" + project_context(profile) + "\n\nResponde SOLO con el JSON del esquema."
 
 
 def _req(requirement: str) -> str:
