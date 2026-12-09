@@ -57,10 +57,15 @@ def parser() -> argparse.ArgumentParser:
     tl.add_argument("--project")
     te = tsub.add_parser("events")
     te.add_argument("task_id")
+    ts = tsub.add_parser("status", help="estado y último aviso de una tarea; sale enseguida")
+    ts.add_argument("task_id")
     tc = tsub.add_parser("cancel", help="marca la tarea como aborted: run y gate ya no la reanudan")
     tc.add_argument("task_id")
     tc.add_argument("--reason", required=True)
 
+    sg = sub.add_parser("signals", help="señales de tareas derivadas; sale enseguida, no espera al run")
+    sg.add_argument("--project")
+    sg.add_argument("--limit", type=int, default=20)
     r = sub.add_parser("run", help="ejecuta una tarea hasta terminar o hasta un gate")
     r.add_argument("task_id")
 
@@ -146,13 +151,18 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
+def _progress(task_id: str, message: str) -> None:
+    """Línea inmediata. Un run largo, en segundo plano, tiene que ir diciendo en qué va: si no, el chat se queda mudo."""
+    print(f"{task_id} · {message}", flush=True)
+
+
 def _ctx(task_id: str, db: Db) -> Ctx:
     row = db.task(task_id)
     profile = prof.load_slug(row["project"])
-    return Ctx(profile, make_runner(profile), db)
+    return Ctx(profile, make_runner(profile), db, progress=_progress)
 
 
-def _report(res: dict, task_id: str) -> None:
+def _report(res: dict, task_id: str, db: Db | None = None) -> None:
     v = res["values"]
     if res["gate"]:
         gate = res["gate"]
@@ -169,8 +179,9 @@ def _report(res: dict, task_id: str) -> None:
     console.print(f"[{color}]{res['status']}[/] {task_id}: {v.get('detail', '')}")
     if v.get("plan") and v.get("mode") == "verify":
         _print_plan(v["plan"])
-    for child in v.get("spawned", []):
-        console.print(f"  ↳ tarea lanzada por el orquestador: {child}")
+    for child in v.get("spawned") or []:
+        title = db.task(child)["title"] if db else ""
+        print(f"DERIVADA {child} creada — {title}. Sigue en esta corrida; orq signals dice cuándo entra en curso.", flush=True)
     for c in v.get("commits", []):
         console.print(f"Commit {c['sha'][:10]} en {c['branch']} ({c['repo']}, {v.get('workdir')})")
     if v.get("review", {}).get("parts", 1) > 1:
@@ -273,11 +284,18 @@ def _dispatch(args, db: Db) -> int:
         _show_profile(prof.resolve(args.project))
     elif args.cmd == "task":
         return _task(args, db)
+    elif args.cmd == "signals":
+        rows = db.signals(args.project, args.limit)
+        if not rows:
+            print("sin señales", flush=True)
+        for e in rows:
+            print(f"{e['ts']} {e['detail']}", flush=True)
     elif args.cmd == "run":
-        _report(start(_ctx(args.task_id, db), args.task_id), args.task_id)
+        _report(start(_ctx(args.task_id, db), args.task_id), args.task_id, db)
     elif args.cmd == "auto":
         p = prof.resolve(args.project)
-        ran = autopilot(Ctx(p, make_runner(p), db), args.max, on_result=lambda tid, res: _report(res, tid))
+        ran = autopilot(Ctx(p, make_runner(p), db, progress=_progress), args.max,
+                        on_result=lambda tid, res: _report(res, tid, db))
         if not ran:
             console.print(f"No hay tareas full pendientes en {p.slug}.")
         _print_backlog(db.backlog(p.slug))
@@ -337,6 +355,15 @@ def _task(args, db: Db) -> int:
     elif args.tcmd == "events":
         for e in db.events(args.task_id):
             console.print(f"{e['ts']} [cyan]{e['kind']}[/] {e['detail'][:300]}")
+    elif args.tcmd == "status":
+        row = db.task(args.task_id)
+        events = db.events(args.task_id)
+        last = events[-1] if events else None
+        print(f"{row['id']} {row['status']} {row['detail']}", flush=True)
+        if last:
+            print(f"último {last['ts']} {last['kind']} {str(last['detail'])[:240]}", flush=True)
+        for child in db.children(args.task_id):
+            print(f"DERIVADA {child['id']} {child['status']} {child['title']}", flush=True)
     elif args.tcmd == "cancel":
         db.cancel(args.task_id, args.reason)
         console.print(f"Tarea [bold]{args.task_id}[/] cancelada. run y gate ya no la reanudan.")

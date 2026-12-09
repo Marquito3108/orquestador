@@ -141,6 +141,17 @@ def test_failed_agent_retries_the_same_step_and_keeps_the_worktree(ctx_factory, 
     assert "parcial.py" in branch_files(repo, "TO") and "nuevo.py" in branch_files(repo, "TO")
 
 
+def test_run_reports_each_agent_as_it_starts(ctx_factory):
+    seen = []
+    ctx = ctx_factory({"planner": plan()})
+    ctx.progress = lambda tid, msg: seen.append(msg)
+    ctx.db.create_task("TO", "demo", "t", "req", "verify")
+    start(ctx, "TO")
+    assert any(m.startswith("explorer empieza") for m in seen)
+    assert any(m.startswith("planner empieza") for m in seen)
+    assert any(m.endswith("terminó") for m in seen)
+
+
 def test_cancel_stops_the_task_and_run_does_not_resume_it(ctx_factory):
     ctx = ctx_factory()
     ctx.db.create_task("TO", "demo", "t", "req", "full")
@@ -190,3 +201,7 @@ def test_autopilot_runs_spawned_tasks_and_skips_critical(ctx_factory):
     assert statuses["A1"] == "done"
     assert statuses["A2"] == "waiting_gate"  # crítica: espera a la persona y el resto sigue
     assert len(ran) == 3 and list(statuses.values()).count("done") == 2
+    child = ctx.db.children("A1")[0]
+    assert child["status"] == "done" and child["title"] == "Siguiente"
+    signals = ctx.db.signals("demo")
+    assert any(s["detail"].startswith(f"DERIVADA {child['id']} en curso") and "Padre A1" in s["detail"] for s in signals)

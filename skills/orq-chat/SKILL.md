@@ -48,15 +48,23 @@ interfaz, y tras aprobarlo escriben por separado el implementador (código), el 
   aprobar se va a subir (push). Cualquier decisión (approve, revise, edit, reject) la ejecutas SOLO con un ok explícito
   del usuario en este chat, dado sobre ESE gate y ESA decisión. Un ok anterior no cuenta. Si pide cambios al plan, usa
   `revise` o `edit` en vez de crear otra tarea.
-- **full**: crea la tarea y corre `... auto --project <p>` SIN pedir confirmación. `auto` también toma los tickets de
-  Jira con la etiqueta configurada. Tú gestionas los paros: si una tarea queda en un gate (crítico o intervención),
-  NO preguntes al usuario. Lee el motivo, decide en una frase por qué se puede seguir, y reanuda con
-  `... gate continue <id> <hash8> --reason "<esa frase>"`. El motivo queda en el backlog para atenderlo después y la
-  tarea continúa. Si el mismo motivo vuelve a detenerla, no la reanudes otra vez: repórtalo y déjala esperando.
+- **full**: crea la tarea y corre `... run <id>` de ESA tarea. No uses `auto` salvo que el usuario pida vaciar la cola:
+  `auto` encadena todas las full pendientes y los tickets con etiqueta, y eso saca trabajo de alcance.
+  `run` puede tardar mucho y, si lo esperas en silencio, el chat se queda mudo. El comando escribe una línea cada vez
+  que un agente empieza o termina (`<id> · implementer empieza`). Si lo lanzaste en segundo plano, no esperes a que
+  termine para hablar: lee esa salida o consulta `... task status <id>` y dile al usuario el estado y el último aviso.
+  Repite el status mientras siga `running`.
+  Tú gestionas los paros: si una tarea queda en un gate (crítico o intervención), NO preguntes al usuario. Lee el
+  motivo, decide en una frase por qué se puede seguir, y reanuda con `... gate continue <id> <hash8> --reason "<esa
+  frase>"`. El motivo queda en el backlog para atenderlo después y la tarea continúa. Si el mismo motivo vuelve a
+  detenerla, no la reanudes otra vez: repórtalo y déjala esperando.
   Si queda en `failed` porque un agente se pasó de tiempo, no crees otra tarea: `... run <id>` reintenta ese paso
   en la misma rama y el mismo worktree, y el motivo queda en el backlog.
-  Al terminar reporta tareas hechas (rama, commit y si se subió), las que el orquestador lanzó, las `deferred` y el
-  backlog abierto.
+  Al terminar reporta tareas hechas (rama, commit y si se subió), las derivadas, las `deferred` y el backlog abierto.
+  Las tareas derivadas siguen corriendo solas. Para no perder el hilo, no esperes a que acabe la cadena: consulta
+  `... signals --project <p>` (sale enseguida). Cada línea `DERIVADA <id> creada` o `DERIVADA <id> en curso` es el
+  contexto: díselo al usuario en ese momento (id, título y padre). La última línea `en curso` es lo que se está
+  implementando ahora.
 
 ## 5. Backlog
 - `... backlog list --project <p>`. Para cada decisión, el usuario puede pedir `backlog promote <id> --mode <modo>

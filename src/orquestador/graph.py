@@ -87,6 +87,7 @@ class Ctx:
     runner: Runner
     db: Db
     jira_factory: Callable[[Jira], Any] = JiraClient
+    progress: Callable[[str, str], None] | None = None
 
 
 def digest(obj: Any) -> str:
@@ -133,11 +134,18 @@ def build(ctx: Ctx, checkpointer) -> Any:
     p = ctx.profile
     db = ctx.db
 
+    def _progress(task_id: str, message: str) -> None:
+        db.event(task_id, "progress", message)
+        if ctx.progress:
+            ctx.progress(task_id, message)
+
     def call(state: TaskState, role: str, prompt: str, schema: dict) -> tuple[dict, float]:
+        _progress(state["task_id"], f"{role} empieza (tope {p.models.timeout_s}s)")
         res = ctx.runner.run(AgentCall(role=role, prompt=prompt, system=prompts.system_prompt(role, p),
                                        cwd=Path(state["workdir"]), grant=grant_for(role, p), model=getattr(p.models, role),
                                        schema=schema, timeout_s=p.models.timeout_s, task_id=state["task_id"]))
         db.event(state["task_id"], role, json.dumps(res.output, ensure_ascii=False)[:2000])
+        _progress(state["task_id"], f"{role} terminó")
         return res.output, state.get("cost_usd", 0.0) + res.cost_usd
 
     # ---------------------------------------------------------------- nodos
@@ -150,6 +158,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
         wd = ws.isolate(p, state["task_id"], state["plan"].get("files", []))
         where = ", ".join(f"{r.rel}@{r.branch}" for r in wd.repos) or "in place"
         db.event(state["task_id"], "isolate", f"{wd.path} ({where})")
+        _progress(state["task_id"], f"worktree {where}")
         return wd.to_state()
 
     def explore(state: TaskState) -> dict:
@@ -266,7 +275,12 @@ def build(ctx: Ctx, checkpointer) -> Any:
                 "violations": violations + check_changes(p.permissions, changed), "cost_usd": cost}
 
     def checks(state: TaskState) -> dict:
-        return {"checks": ws.run_checks(p, Path(state["workdir"]), CHECK_KINDS)}
+        _progress(state["task_id"], "corriendo build, test y lint")
+        results = ws.run_checks(p, Path(state["workdir"]), CHECK_KINDS)
+        failed = [c for c in results if not c["ok"]]
+        _progress(state["task_id"], f"comandos: {len(results) - len(failed)} ok, {len(failed)} fallaron" if results
+                  else "sin comandos de build, test o lint")
+        return {"checks": results}
 
     def retry_checks(state: TaskState) -> dict:
         failed = [c for c in state["checks"] if not c["ok"]]
@@ -406,8 +420,10 @@ def build(ctx: Ctx, checkpointer) -> Any:
                 child = f"T-{datetime.now():%Y%m%d-%H%M%S}-{i}-{slugify(title)[:20]}"
                 db.create_task(child, p.slug, title, req or title, "full", parent=state["task_id"])
                 spawned.append(child)
+                _progress(state["task_id"], f"DERIVADA {child} creada: {title}. Padre {state['task_id']}.")
             else:
                 db.add_backlog(p.slug, state["task_id"], "followup", title, req)
+                _progress(state["task_id"], f"backlog: {title}")
         return spawned
 
     # ---------------------------------------------------------------- rutas
@@ -515,6 +531,13 @@ def start(ctx: Ctx, task_id: str) -> dict:
     if row["mode"] not in ctx.profile.permissions.modes:
         raise OrqError(f"el proyecto {ctx.profile.slug} no permite el modo {row['mode']}")
     ctx.db.set_status(task_id, "running")
+    if row["parent"]:
+        parent = ctx.db.task(row["parent"], required=False)
+        padre = f"{row['parent']} ({parent['title']})" if parent else row["parent"]
+        signal = f"DERIVADA {task_id} en curso: {row['title']}. Padre {padre}."
+        ctx.db.event(task_id, "signal", signal)
+        if ctx.progress:
+            ctx.progress(task_id, signal)
     given = json.loads(row["plan"]) if row["plan"] else None
     return _invoke(ctx, task_id, {"task_id": task_id, "mode": row["mode"], "title": row["title"],
                                   "requirement": row["requirement"], "jira_key": row["jira_key"],
@@ -590,8 +613,10 @@ def resume(ctx: Ctx, task_id: str, decision: dict) -> dict:
 
 
 def autopilot(ctx: Ctx, max_tasks: int | None = None, on_result=None) -> list[tuple[str, dict]]:
-    """Modo full desde el chat: ejecuta las tareas `full` pendientes del proyecto, incluidas las que el propio orquestador
-    se lance al terminar otras. Una tarea crítica se queda esperando a la persona y el resto sigue."""
+    """Ejecuta las tareas full pendientes, incluidas las derivadas que aparecen al terminar una.
+
+    Cada derivada deja una señal (`DERIVADA … en curso`) antes de empezar, para que el chat sepa qué se está
+    implementando sin esperar a que acabe la cadena."""
     limit = ctx.profile.gates.max_auto_tasks if max_tasks is None else max_tasks
     done: list[tuple[str, dict]] = []
     if ctx.profile.jira.enabled and ctx.profile.jira.auto_label:

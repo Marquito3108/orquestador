@@ -161,6 +161,21 @@ class Db:
             raise OrqError(f"no existe la tarea {task_id}")
         return row
 
+    def signals(self, project: str | None = None, limit: int = 20) -> list[sqlite3.Row]:
+        """Señales de tareas derivadas. El chat las lee con un comando corto mientras la corrida larga sigue."""
+        q = ("SELECT e.ts, e.task_id, e.detail, t.title, t.parent, t.status FROM events e "
+             "JOIN tasks t ON t.id = e.task_id WHERE e.detail LIKE 'DERIVADA %'")
+        args: list = []
+        if project:
+            q += " AND t.project = ?"
+            args.append(project)
+        q += " ORDER BY e.id DESC LIMIT ?"
+        args.append(limit)
+        return list(reversed(self.conn.execute(q, args).fetchall()))
+
+    def children(self, task_id: str) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT * FROM tasks WHERE parent = ? ORDER BY created_at", (task_id,)).fetchall()
+
     def tasks(self, project: str | None = None) -> list[sqlite3.Row]:
         if project:
             return self.conn.execute("SELECT * FROM tasks WHERE project = ? ORDER BY created_at", (project,)).fetchall()
