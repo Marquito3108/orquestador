@@ -292,7 +292,22 @@ def test_tui_fits_terminal_height(ctx_factory):
     out = Console(record=True, width=80, height=25)
     out.print(tui.render(tui.snapshot(), height=25))
     lines = out.export_text().rstrip("\n").split("\n")
-    assert len(lines) < 25 and "Tareas (" in lines[1] and " de 30)" in lines[1]
+    tasks = next(ln for ln in lines if "Tareas (" in ln)
+    assert len(lines) < 25 and " de 30)" in tasks
+
+
+def test_tui_colors_each_status(ctx_factory):
+    ctx = ctx_factory()
+    ctx.db.create_task("RUN", "demo", "en curso", "req", "full")
+    ctx.db.set_status("RUN", "running", "va")
+    ctx.db.create_task("OK", "demo", "hecha", "req", "full")
+    ctx.db.set_status("OK", "done", "listo")
+    ctx.db.create_task("BAD", "demo", "fallo", "req", "full")
+    ctx.db.set_status("BAD", "failed", "error")
+    ctx.db.add_backlog("demo", "BAD", "critical", "revisar")
+    table = tui.render(tui.snapshot()).renderables[2].renderable
+    by_id = {table.columns[0]._cells[i]: str(row.style) for i, row in enumerate(table.rows)}
+    assert by_id["RUN"] == "cyan" and by_id["OK"] == "green" and by_id["BAD"] == "red"
 
 
 def test_claude_runner_is_isolated_from_user_config(tmp_path):

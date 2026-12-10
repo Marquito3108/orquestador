@@ -35,8 +35,9 @@ def _local_hms(ts: str) -> str:
 
 PID_FILE = "tui.pid"
 SETTINGS = "settings.toml"
-STATUS_STYLE = {"done": "green", "running": "cyan", "waiting_gate": "bold yellow", "deferred": "yellow",
-                "pending": "white", "failed": "red", "rejected": "red", "aborted": "red"}
+STATUS_STYLE = {"done": "green", "running": "cyan", "waiting_gate": "yellow", "deferred": "magenta",
+                "pending": "blue", "failed": "red", "rejected": "red", "aborted": "red"}
+BACKLOG_STYLE = {"critical": "red", "decision": "yellow", "question": "blue", "followup": "cyan", "deferred": "magenta"}
 
 
 # ---------------------------------------------------------------- preferencias globales
@@ -167,38 +168,48 @@ def _budget(height: int | None, n_gates: int) -> dict[str, int]:
     """Filas por panel para que todo quepa en la terminal (una fila por registro); None = sin límite."""
     if not height:
         return {"gates": 1000, "tasks": 1000, "backlog": 1000, "events": 15}
-    free = max(height - 1 - 4 * PANEL_OVERHEAD - 1, 4)
+    free = max(height - 2 - 4 * PANEL_OVERHEAD - 1, 4)  # encabezado + leyenda de colores
     gates = min(n_gates, max(free // 3, 1))
     rest = max(free - max(gates, 1), 3)
     return {"gates": gates, "tasks": max(rest * 2 // 5, 1), "backlog": max(rest * 2 // 5, 1),
             "events": max(rest - 2 * (rest * 2 // 5), 1)}
 
 
+def _status(value: str) -> Text:
+    return Text(value, style=STATUS_STYLE.get(value, ""))
+
+
 def render(snap: dict, project: str | None = None, height: int | None = None) -> Group:
     lim = _budget(height, len(snap["gates"]))
     header = Text(f"orq · {time.strftime('%H:%M:%S')} · {project or 'todos los proyectos'} · "
                   f"{len(snap['projects'])} proyectos · Ctrl+C para cerrar", style="bold")
+    legend = Text.assemble(
+        ("hecho ", "green"), ("en curso ", "cyan"), ("gate ", "yellow"),
+        ("diferida ", "magenta"), ("pendiente ", "blue"), ("fallo ", "red"))
     t = _table("Tarea", "Proyecto", "Modo", "Estado", "Padre", "Detalle")
     for r in snap["tasks"][:lim["tasks"]]:
-        t.add_row(r["id"], r["project"], r["mode"], Text(r["status"], style=STATUS_STYLE.get(r["status"], "")),
-                  r["parent"] or "-", (r["detail"] or "").replace("\n", " "))
+        style = STATUS_STYLE.get(r["status"], "")
+        t.add_row(r["id"], r["project"], r["mode"], _status(r["status"]), r["parent"] or "-",
+                  (r["detail"] or "").replace("\n", " "), style=style)
     g = _table("Tarea", "Gate", "Hash", "Aprobar")
     for r in snap["gates"][:lim["gates"]]:
         gate = json.loads(r["pending_gate"] or "{}")
         h = gate.get("hash", "")[:8]
-        crit = " CRÍTICO" if gate.get("critical") or gate.get("violations") else ""
-        g.add_row(r["id"], f"GATE-{gate.get('gate', '?')}{crit}", h, f"orq gate approve {r['id']} {h}")
+        crit = bool(gate.get("critical") or gate.get("violations"))
+        g.add_row(r["id"], f"GATE-{gate.get('gate', '?')}" + (" CRÍTICO" if crit else ""), h,
+                  f"orq gate approve {r['id']} {h}", style="red" if crit else "yellow")
     b = _table("#", "Tipo", "Proyecto", "Tarea", "Título")
     for r in snap["backlog"][:lim["backlog"]]:
-        b.add_row(str(r["id"]), r["kind"], r["project"], r["task_id"] or "-", r["title"].replace("\n", " "))
+        b.add_row(str(r["id"]), Text(r["kind"], style=BACKLOG_STYLE.get(r["kind"], "")), r["project"],
+                  r["task_id"] or "-", r["title"].replace("\n", " "), style=BACKLOG_STYLE.get(r["kind"], ""))
     e = _table("Hora", "Tarea", "Evento", "Detalle")
     for r in snap["events"][:lim["events"]]:
-        e.add_row(_local_hms(r["ts"]), r["task_id"], r["kind"], r["detail"].replace("\n", " "))
+        e.add_row(_local_hms(r["ts"]), r["task_id"], _status(r["kind"]), r["detail"].replace("\n", " "))
 
     def title(name: str, shown: int, total: int) -> str:
         return f"{name} ({total})" if shown >= total else f"{name} ({shown} de {total})"
 
-    return Group(header,
+    return Group(header, legend,
                  Panel(t, title=title("Tareas", lim["tasks"], len(snap["tasks"]))),
                  Panel(g, title=title("Gates pendientes", lim["gates"], len(snap["gates"])), border_style="yellow"),
                  Panel(b, title=title("Backlog abierto", lim["backlog"], len(snap["backlog"])), border_style="magenta"),
