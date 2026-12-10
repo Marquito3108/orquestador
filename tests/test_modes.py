@@ -85,6 +85,7 @@ def test_full_self_approves_and_sends_decisions_to_backlog(ctx_factory, repo):
     assert kinds == ["decision", "followup", "question"]
     child = res["values"]["spawned"]
     assert len(child) == 1 and ctx.db.task(child[0])["parent"] == "F1" and ctx.db.task(child[0])["mode"] == "full"
+    assert ctx.db.task(child[0])["requirement"] == "rb\n\nTarea padre F1: Hacer A\n\nreq"
     assert len(AdrStore.for_project("demo").list()) == 1  # el ADR se crea una sola vez
     assert "nuevo.py" in branch_files(repo, "F1")
 
@@ -203,5 +204,6 @@ def test_autopilot_runs_spawned_tasks_and_skips_critical(ctx_factory):
     assert len(ran) == 3 and list(statuses.values()).count("done") == 2
     child = ctx.db.children("A1")[0]
     assert child["status"] == "done" and child["title"] == "Siguiente"
+    assert child["requirement"] == "r2\n\nTarea padre A1: Primera\n\nr1"
     signals = ctx.db.signals("demo")
     assert any(s["detail"].startswith(f"DERIVADA {child['id']} en curso") and "Padre A1" in s["detail"] for s in signals)

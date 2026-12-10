@@ -6,3 +6,5 @@ __pycache__/
 *.sqlite
 *.sqlite-*
 *.db
+tools/lucene/lib/
+tools/lucene/classes/

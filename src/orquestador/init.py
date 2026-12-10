@@ -143,6 +143,7 @@ def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> P
     for c in components:
         languages += [lang for lang in c.languages if lang not in languages]
     conventions = _csv(ask.text("Archivos de convenciones para los agentes", ", ".join(det.conventions)))
+    corpus = _csv(ask.text("Documentos a indexar con Lucene (specs, requerimientos, fuente de verdad; rutas relativas)", ""))
 
     console.rule("[bold]Permisos y modos")
     for k, v in MODE_HELP.items():
@@ -186,7 +187,7 @@ def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> P
 
     profile = ProjectProfile(name=name, slug=slug, root=str(root), description=description, architecture=architecture,
                              architecture_notes=notes, languages=languages, components=components,
-                             conventions=conventions, permissions=perms, models=models, gates=gates,
+                             conventions=conventions, corpus=corpus, permissions=perms, models=models, gates=gates,
                              workspace=workspace, jira=jira)
     path = save(profile)
     db = Db()

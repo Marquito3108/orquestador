@@ -178,10 +178,10 @@ def render(snap: dict, project: str | None = None, height: int | None = None) ->
     lim = _budget(height, len(snap["gates"]))
     header = Text(f"orq · {time.strftime('%H:%M:%S')} · {project or 'todos los proyectos'} · "
                   f"{len(snap['projects'])} proyectos · Ctrl+C para cerrar", style="bold")
-    t = _table("Tarea", "Proyecto", "Modo", "Estado", "Detalle")
+    t = _table("Tarea", "Proyecto", "Modo", "Estado", "Padre", "Detalle")
     for r in snap["tasks"][:lim["tasks"]]:
         t.add_row(r["id"], r["project"], r["mode"], Text(r["status"], style=STATUS_STYLE.get(r["status"], "")),
-                  (r["detail"] or "").replace("\n", " "))
+                  r["parent"] or "-", (r["detail"] or "").replace("\n", " "))
     g = _table("Tarea", "Gate", "Hash", "Aprobar")
     for r in snap["gates"][:lim["gates"]]:
         gate = json.loads(r["pending_gate"] or "{}")

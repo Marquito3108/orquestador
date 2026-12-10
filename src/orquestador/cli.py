@@ -18,6 +18,7 @@ from .errors import OrqError
 from . import tui
 from .graph import Ctx, autopilot, continue_full, mermaid, resume, start
 from .init import DefaultsAsker, RichAsker, run_init
+from . import lucene_index
 from .intake import take
 from .jira import JiraClient
 from .prompts import normalize_plan
@@ -36,6 +37,9 @@ def parser() -> argparse.ArgumentParser:
     i.add_argument("--force", action="store_true", help="reconfigura un proyecto existente")
 
     sub.add_parser("projects", help="proyectos configurados")
+    ix = sub.add_parser("index", help="reconstruye el índice Lucene de los documentos declarados en el perfil")
+    ix.add_argument("--project")
+    ix.add_argument("--query", help="busca en el índice y muestra los trozos")
     s = sub.add_parser("show", help="muestra el perfil de un proyecto")
     s.add_argument("--project")
 
@@ -248,6 +252,7 @@ def _show_profile(p: prof.ProjectProfile) -> None:
     console.print(f"Espacio: {p.workspace.isolation} (base {p.workspace.base_branch or 'rama actual'}) · {push}")
     j = p.jira
     console.print(f"Jira: {f'{j.host} ({j.write}), auto: etiqueta {j.auto_label!r} en modo {j.auto_mode}' if j.enabled else 'no'}")
+    console.print("Índice Lucene: " + (", ".join(p.corpus) or "sin documentos declarados"))
 
 
 NO_AUTOSTART = {"tui", "graph"}
@@ -282,6 +287,17 @@ def _dispatch(args, db: Db) -> int:
         console.print(t)
     elif args.cmd == "show":
         _show_profile(prof.resolve(args.project))
+    elif args.cmd == "index":
+        p = prof.resolve(args.project)
+        docs = lucene_index.sync(p)
+        console.print(f"Indexados {len(docs)} documento(s) en {lucene_index.paths.index_dir(p.slug)}")
+        for rel in docs:
+            console.print(f"  {rel}")
+        if not docs:
+            console.print("Nada que indexar: declara rutas en `corpus` del perfil.")
+        if args.query:
+            for hit in lucene_index.search(p, args.query):
+                console.print(f"[cyan]{hit['path']}[/] {hit['snippet']}")
     elif args.cmd == "task":
         return _task(args, db)
     elif args.cmd == "signals":

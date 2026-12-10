@@ -259,6 +259,16 @@ def test_tui_renders_tasks_gates_backlog(ctx_factory):
     assert "GATE-PLAN CRÍTICO" in text and "Backlog abierto (1)" in text and "orq gate approve G1" in text
 
 
+def test_tui_shows_the_parent_of_a_derived_task(ctx_factory):
+    ctx = ctx_factory()
+    ctx.db.create_task("P1", "demo", "Padre", "req padre", "full")
+    ctx.db.create_task("H1", "demo", "Hija", "req hija", "full", parent="P1")
+    out = Console(record=True, width=180)
+    out.print(tui.render(tui.snapshot()))
+    line = next(ln for ln in out.export_text().splitlines() if "H1" in ln)
+    assert "P1" in line
+
+
 def test_tui_autostart_rules(monkeypatch):
     assert tui.ensure_running({"ORQ_NO_TUI": "1"}) == "desactivado"
     tui.save_settings(tui_autostart=False)

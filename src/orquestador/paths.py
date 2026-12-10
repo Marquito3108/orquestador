@@ -44,6 +44,13 @@ def worktrees_dir(slug: str) -> Path:
     return p
 
 
+def index_dir(slug: str) -> Path:
+    """Índice Lucene del proyecto (ADR 0017). Uno por proyecto, no uno por worktree."""
+    p = home() / "index" / slug
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
 def logs_dir() -> Path:
     p = home() / "logs"
     p.mkdir(parents=True, exist_ok=True)

@@ -218,6 +218,7 @@ class ProjectProfile(_Model):
     languages: list[str] = []
     components: list[Component] = []
     conventions: list[str] = []  # archivos de reglas del proyecto que se dan a los agentes (AGENTS.md, CLAUDE.md...)
+    corpus: list[str] = []  # specs, requerimientos y fuente de verdad escrita que Lucene indexa (ADR 0017)
     permissions: Permissions = Permissions()
     models: Models = Models()
     gates: Gates = Gates()
@@ -230,6 +231,19 @@ class ProjectProfile(_Model):
         """Ruta absoluta y larga: en Windows una ruta 8.3 (MARCO~1) no casa con las reglas de permisos del agente."""
         p = Path(v)
         return str(p.resolve()) if p.exists() else v
+
+    @field_validator("corpus")
+    @classmethod
+    def _corpus(cls, v: list[str]) -> list[str]:
+        out = []
+        for raw in v:
+            p = raw.replace("\\", "/").strip()
+            if not p:
+                continue
+            if p.startswith("/") or re.match(r"^[A-Za-z]:", p) or ".." in p.split("/"):
+                raise ValueError(f"la ruta del corpus debe ser relativa y sin '..': {p!r}")
+            out.append(p.rstrip("/") or ".")
+        return list(dict.fromkeys(out))
 
     @field_validator("architecture")
     @classmethod

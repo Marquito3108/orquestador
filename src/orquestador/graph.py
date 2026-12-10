@@ -31,7 +31,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from . import paths, prompts
+from . import lucene_index, paths, prompts
 from . import workspace as ws
 from .adr import AdrStore
 from .db import Db
@@ -141,6 +141,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
 
     def call(state: TaskState, role: str, prompt: str, schema: dict) -> tuple[dict, float]:
         _progress(state["task_id"], f"{role} empieza (tope {p.models.timeout_s}s)")
+        prompt = lucene_index.attach(p, state.get("requirement", ""), prompt)
         res = ctx.runner.run(AgentCall(role=role, prompt=prompt, system=prompts.system_prompt(role, p),
                                        cwd=Path(state["workdir"]), grant=grant_for(role, p), model=getattr(p.models, role),
                                        schema=schema, timeout_s=p.models.timeout_s, task_id=state["task_id"]))
@@ -418,7 +419,10 @@ def build(ctx: Ctx, checkpointer) -> Any:
                 and len(spawned) < p.gates.max_auto_tasks
             if auto:
                 child = f"T-{datetime.now():%Y%m%d-%H%M%S}-{i}-{slugify(title)[:20]}"
-                db.create_task(child, p.slug, title, req or title, "full", parent=state["task_id"])
+                db.create_task(child, p.slug, title,
+                               derived_requirement(state["task_id"], state["title"], state.get("requirement", ""),
+                                                   req or title),
+                               "full", parent=state["task_id"])
                 spawned.append(child)
                 _progress(state["task_id"], f"DERIVADA {child} creada: {title}. Padre {state['task_id']}.")
             else:
@@ -610,6 +614,13 @@ def resume(ctx: Ctx, task_id: str, decision: dict) -> dict:
                                                  ensure_ascii=False)
                  + (f" · observaciones: {decision['feedback']}" if decision.get("feedback") else ""))
     return _invoke(ctx, task_id, Command(resume=decision))
+
+
+def derived_requirement(parent_id: str, parent_title: str, parent_requirement: str, followup: str) -> str:
+    """La derivada guarda su pedido y el requerimiento de la tarea que la originó, para no arrancar sin ese hilo."""
+    parts = [p for p in (followup.strip(), f"Tarea padre {parent_id}: {parent_title}".strip(),
+                         parent_requirement.strip()) if p]
+    return "\n\n".join(parts)
 
 
 def autopilot(ctx: Ctx, max_tasks: int | None = None, on_result=None) -> list[tuple[str, dict]]:
