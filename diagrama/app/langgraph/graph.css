@@ -1,0 +1,25 @@
+main.wide { max-width: 1180px; }
+.nav { margin: 0 0 10px; font-family: ui-sans-serif, system-ui, sans-serif; font-size: 0.85rem; }
+.nav a { color: #0f766e; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 14px; font-family: ui-sans-serif, system-ui, sans-serif; font-size: 0.85rem; }
+.controls button { border: 1px solid #d6d3d1; background: #fff; border-radius: 8px; padding: 6px 10px; cursor: pointer; }
+.controls button.on { border-color: #0f766e; background: #f0fdfa; }
+.graphwrap { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(280px, 0.85fr); gap: 18px; align-items: start; }
+.graphwrap svg { width: 100%; height: auto; background: #fff; border: 1px solid #d6d3d1; border-radius: 12px; }
+.inspect { background: #fff; border: 1px solid #d6d3d1; border-radius: 12px; padding: 14px; }
+.inspect h2 { margin-top: 12px; }
+.inspect p { margin: 6px 0; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chips code { font-size: 0.75rem; background: #f5f5f4; border-radius: 6px; padding: 2px 6px; }
+.states { padding-left: 0; list-style: none; }
+.states li { margin: 6px 0; font-size: 0.9rem; }
+.states b { font-family: ui-sans-serif, system-ui, sans-serif; font-size: 0.78rem; margin-right: 6px; }
+.blue { color: #1d4ed8; }
+.cyan { color: #0e7490; }
+.amber { color: #b45309; }
+.green { color: #15803d; }
+.magenta { color: #a21caf; }
+.red { color: #b91c1c; }
+@media (max-width: 860px) {
+  .graphwrap { grid-template-columns: 1fr; }
+}

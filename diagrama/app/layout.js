@@ -1,6 +1,8 @@
+import "./globals.css"
+
 export const metadata = {
-  title: "Dónde entra el PO",
-  description: "Flujo actual del orquestador y el lugar del agente de producto",
+  title: "Diagramas del orquestador",
+  description: "Flujo de una tarea, el PO, y el grafo de LangGraph",
 }
 
 export default function RootLayout({ children }) {

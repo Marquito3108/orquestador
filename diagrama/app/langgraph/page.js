@@ -1,0 +1,267 @@
+"use client"
+
+import { useMemo, useState } from "react"
+import Link from "next/link"
+import "./graph.css"
+
+const W = 132
+const H = 42
+
+const nodes = {
+  START: { x: 28, y: 12, kind: "end", title: "START", writes: ["task_id", "mode", "title", "requirement"], text: "LangGraph entra con el estado inicial de la tarea." },
+  prepare: { x: 28, y: 78, kind: "step", title: "prepare", writes: ["workdir", "repos", "retries", "feedback", "cost_usd", "status", "spawned", "commits", "pushed"], text: "Abre la carpeta de planeación. Deja retries en 0 y status en running. retries es un solo contador para checks, review y human." },
+  explore: { x: 28, y: 144, kind: "step", title: "explore", writes: ["dossier", "cost_usd"], text: "Si ya hay plan del chat o dossier, no vuelve a leer. Si no, llama al explorador." },
+  plan: { x: 28, y: 210, kind: "step", title: "plan", writes: ["plan", "plan_hash", "plan_by", "given_plan", "plan_feedback", "plan_action", "cost_usd"], text: "Adopta el plan dado o llama al planificador. Un revise usa plan_feedback." },
+  ux: { x: 28, y: 276, kind: "step", title: "ux", writes: ["ux", "cost_usd"], text: "Solo corre si el proyecto tiene interfaz. Si no, no escribe nada." },
+  triage: { x: 28, y: 342, kind: "cond", title: "triage", writes: ["critical", "adr"], text: "En full anota backlog. La arista mira mode: verify va a finalize." },
+  finalize: { x: 220, y: 342, kind: "end", title: "finalize", writes: ["status", "spawned", "commits", "pushed", "adr", "detail"], text: "Cierra la tarea. En verify no escribe código. status queda done. commits y pushed van aparte: done no afirma que el push haya salido. Sin push, pushed queda en falso." },
+  gate_plan: { x: 28, y: 418, kind: "gate", title: "gate_plan", writes: ["plan_action", "plan_rounds", "plan_feedback", "given_plan", "plan_by", "status", "detail"], text: "interrupt() en supervised, o en full si hay crítico. Sin efectos al lado: el backlog ya se escribió en triage." },
+  isolate: { x: 28, y: 494, kind: "step", title: "isolate", writes: ["workdir", "repos"], text: "Crea el worktree de la tarea y guarda su ruta en el estado." },
+  implement: { x: 28, y: 570, kind: "cond", title: "implement", writes: ["baseline", "changed", "violations", "cost_usd"], text: "Escribe por zona. Si hay violación, la arista mira mode." },
+  escalate: { x: 220, y: 548, kind: "step", title: "escalate", writes: ["detail"], text: "Solo full. Anota la violación como crítica y pasa a human." },
+  human: { x: 220, y: 624, kind: "gate", title: "human", writes: ["status", "retries", "violations", "feedback", "detail"], text: "GATE-HUMAN con interrupt(). Rechazar deja status aborted. También escribe el contador compartido retries." },
+  checks: { x: 28, y: 646, kind: "cond", title: "checks", writes: ["checks"], text: "Corre build, test y lint. Pasa a review solo si todos quedaron ok. Una prueba no ejecutada cuenta como fallo." },
+  retry_checks: { x: 400, y: 646, kind: "cond", title: "retry_checks", writes: ["feedback", "retries", "diff_hash", "detail"], text: "Suma el contador compartido retries y guarda el fallo en feedback." },
+  review: { x: 28, y: 722, kind: "cond", title: "review", writes: ["review", "diff_hash", "feedback", "cost_usd"], text: "Revisa el diff por partes. ok exige todas las partes y ningún hallazgo grave." },
+  retry_review: { x: 400, y: 722, kind: "cond", title: "retry_review", writes: ["retries", "detail"], text: "Suma el mismo contador retries cuando la revisión no aprueba." },
+  gate_close: { x: 28, y: 798, kind: "gate", title: "gate_close", writes: ["status", "detail"], text: "Full aprueba solo. Supervised hace interrupt() sobre diff_hash." },
+  defer: { x: 220, y: 798, kind: "end", title: "defer", writes: ["status", "detail"], text: "Full, reintentos agotados. status deferred y el motivo va al backlog." },
+  END: { x: 28, y: 874, kind: "end", title: "END", writes: ["status"], text: "El hilo termina. El último status queda en checkpoints.sqlite y en orq.db." },
+}
+
+const edges = [
+  { from: "START", to: "prepare", kind: "fixed" },
+  { from: "prepare", to: "explore", kind: "fixed" },
+  { from: "explore", to: "plan", kind: "fixed" },
+  { from: "plan", to: "ux", kind: "fixed" },
+  { from: "ux", to: "triage", kind: "fixed" },
+  { from: "triage", to: "finalize", kind: "cond", label: "verify", modes: ["verify"] },
+  { from: "triage", to: "gate_plan", kind: "cond", label: "supervised / full", modes: ["supervised", "full"] },
+  { from: "gate_plan", to: "plan", kind: "cond", label: "revise / edit", modes: ["supervised", "full"] },
+  { from: "gate_plan", to: "END", kind: "cond", label: "reject", modes: ["supervised", "full"] },
+  { from: "gate_plan", to: "isolate", kind: "cond", label: "approve", modes: ["supervised", "full"] },
+  { from: "isolate", to: "implement", kind: "fixed", modes: ["supervised", "full"] },
+  { from: "implement", to: "checks", kind: "cond", label: "sin violación", modes: ["supervised", "full"] },
+  { from: "implement", to: "escalate", kind: "cond", label: "violación y full", modes: ["full"] },
+  { from: "implement", to: "human", kind: "cond", label: "violación", modes: ["supervised"] },
+  { from: "escalate", to: "human", kind: "fixed", modes: ["full"] },
+  { from: "human", to: "implement", kind: "cond", label: "aprueba", modes: ["supervised", "full"] },
+  { from: "human", to: "END", kind: "cond", label: "aborted", modes: ["supervised", "full"] },
+  { from: "checks", to: "review", kind: "cond", label: "todos ok", modes: ["supervised", "full"] },
+  { from: "checks", to: "retry_checks", kind: "cond", label: "alguno falló", modes: ["supervised", "full"] },
+  { from: "retry_checks", to: "implement", kind: "cond", label: "quedan intentos", modes: ["supervised", "full"] },
+  { from: "retry_checks", to: "defer", kind: "cond", label: "agotados, full", modes: ["full"] },
+  { from: "retry_checks", to: "human", kind: "cond", label: "agotados", modes: ["supervised"] },
+  { from: "review", to: "gate_close", kind: "cond", label: "review.ok", modes: ["supervised", "full"] },
+  { from: "review", to: "retry_review", kind: "cond", label: "no aprobó", modes: ["supervised", "full"] },
+  { from: "retry_review", to: "implement", kind: "cond", label: "quedan intentos", modes: ["supervised", "full"] },
+  { from: "retry_review", to: "defer", kind: "cond", label: "agotados, full", modes: ["full"] },
+  { from: "retry_review", to: "human", kind: "cond", label: "agotados", modes: ["supervised"] },
+  { from: "gate_close", to: "finalize", kind: "cond", label: "approve", modes: ["supervised", "full"] },
+  { from: "gate_close", to: "END", kind: "cond", label: "rejected", modes: ["supervised"] },
+  { from: "defer", to: "END", kind: "fixed", modes: ["full"] },
+  { from: "finalize", to: "END", kind: "fixed" },
+]
+
+const feliz = ["START", "prepare", "explore", "plan", "ux", "triage", "gate_plan", "isolate", "implement", "checks", "review", "gate_close", "finalize", "END"]
+const hastaPlan = ["START", "prepare", "explore", "plan", "ux", "triage", "gate_plan"]
+const hastaImplement = ["START", "prepare", "explore", "plan", "ux", "triage", "gate_plan", "isolate", "implement"]
+const colaFeliz = ["checks", "review", "gate_close", "finalize", "END"]
+
+const paths = {
+  verify: {
+    feliz: ["START", "prepare", "explore", "plan", "ux", "triage", "finalize", "END"],
+  },
+  supervised: {
+    feliz,
+    corregir: [...hastaPlan, "plan", "ux", "triage", "gate_plan", "isolate", "implement", ...colaFeliz],
+    rechazar_plan: [...hastaPlan, "END"],
+    violacion: [...hastaImplement, "human", "implement", ...colaFeliz],
+    agotado: [...hastaImplement, "checks", "retry_checks", "human"],
+    rechazar_cierre: [...hastaImplement, "checks", "review", "gate_close", "END"],
+  },
+  full: {
+    feliz,
+    corregir: [...hastaPlan, "plan", "ux", "triage", "gate_plan", "isolate", "implement", ...colaFeliz],
+    rechazar_plan: [...hastaPlan, "END"],
+    violacion: [...hastaImplement, "escalate", "human", "implement", ...colaFeliz],
+    agotado: [...hastaImplement, "checks", "retry_checks", "defer", "END"],
+  },
+}
+
+const scenarioLabels = {
+  feliz: "feliz",
+  corregir: "corregir plan",
+  rechazar_plan: "rechazar plan",
+  violacion: "violación",
+  agotado: "reintentos agotados",
+  rechazar_cierre: "rechazar cierre",
+}
+
+const statuses = [
+  ["pending", "blue", "La tarea existe y aún no corre."],
+  ["running", "cyan", "El grafo está avanzando."],
+  ["waiting_gate", "amber", "Un interrupt() detuvo el proceso."],
+  ["done", "green", "finalize cerró la tarea. No afirma que el push haya salido."],
+  ["deferred", "magenta", "defer la mandó al backlog."],
+  ["failed", "red", "No es una arista. Un nodo lanzó error, o el hilo terminó todavía en running."],
+  ["rejected", "red", "Un gate rechazó el plan o el cierre."],
+  ["aborted", "red", "human rechazó, o task cancel la sacó."],
+]
+
+function box(id) {
+  const n = nodes[id]
+  return { ...n, w: W, h: H, cx: n.x + W / 2, cy: n.y + H / 2 }
+}
+
+function pathFor(edge) {
+  const a = box(edge.from)
+  const b = box(edge.to)
+  if (edge.from === "gate_plan" && edge.to === "plan") {
+    return `M ${a.x} ${a.cy} C ${a.x - 46} ${a.cy}, ${b.x - 46} ${b.cy}, ${b.x} ${b.cy}`
+  }
+  if (edge.from === "retry_checks" && edge.to === "implement" || edge.from === "retry_review" && edge.to === "implement") {
+    return `M ${a.x + W} ${a.cy} C ${a.x + W + 36} ${a.cy}, 560 ${box("implement").cy}, ${box("implement").x + W} ${box("implement").cy}`
+  }
+  if (Math.abs(a.cx - b.cx) < 8) return `M ${a.cx} ${a.y + H} L ${b.cx} ${b.y}`
+  if (b.y > a.y + H - 4) return `M ${a.cx} ${a.y + H} C ${a.cx} ${a.y + H + 24}, ${b.cx} ${b.y - 24}, ${b.cx} ${b.y}`
+  if (b.x > a.x) return `M ${a.x + W} ${a.cy} L ${b.x} ${b.cy}`
+  return `M ${a.x} ${a.cy} L ${b.x + W} ${b.cy}`
+}
+
+function used(edge, mode) {
+  return !edge.modes || edge.modes.includes(mode)
+}
+
+export default function LangGraphPage() {
+  const [mode, setMode] = useState("full")
+  const [scenario, setScenario] = useState("feliz")
+  const [step, setStep] = useState(0)
+  const [picked, setPicked] = useState("START")
+  const route = paths[mode][scenario] ?? paths[mode].feliz
+  const current = route[Math.min(step, route.length - 1)]
+  const selected = nodes[picked]
+  const outgoing = edges.filter((e) => e.from === picked)
+  const walked = useMemo(() => {
+    const pairs = new Set()
+    const last = Math.min(step, route.length - 1)
+    for (let i = 0; i < last; i++) pairs.add(`${route[i]}>${route[i + 1]}`)
+    return pairs
+  }, [route, step])
+
+  function choose(next) {
+    const keep = paths[next][scenario] ? scenario : "feliz"
+    setMode(next)
+    setScenario(keep)
+    setStep(0)
+    setPicked("START")
+  }
+
+  function chooseScenario(next) {
+    setScenario(next)
+    setStep(0)
+    setPicked("START")
+  }
+
+  function advance(delta) {
+    setStep((n) => {
+      const next = Math.max(0, Math.min(route.length - 1, n + delta))
+      setPicked(route[next])
+      return next
+    })
+  }
+
+  return (
+    <main className="wide">
+      <p className="nav"><Link href="/">Flujo de la tarea y el PO</Link></p>
+      <h1>Nodos, aristas y estado en LangGraph</h1>
+      <p className="lead">
+        Cada tarea es un hilo: thread_id es el id de la tarea. El estado es un TaskState.
+        Un nodo recibe ese estado y devuelve solo los campos que cambia. LangGraph los mezcla
+        y SqliteSaver los guarda en checkpoints.sqlite. Cada escenario recorre una caminata real de las aristas.
+      </p>
+      <div className="controls">
+        {["verify", "supervised", "full"].map((m) => (
+          <button key={m} type="button" className={mode === m ? "on" : ""} onClick={() => choose(m)}>{m}</button>
+        ))}
+        <button type="button" onClick={() => advance(-1)}>Anterior</button>
+        <button type="button" onClick={() => advance(1)}>Siguiente nodo</button>
+        <span>Paso {step + 1} de {route.length}: {current} · {scenarioLabels[scenario]}</span>
+      </div>
+      <div className="controls">
+        {Object.keys(paths[mode]).map((id) => (
+          <button key={id} type="button" className={scenario === id ? "on" : ""} onClick={() => chooseScenario(id)}>{scenarioLabels[id]}</button>
+        ))}
+      </div>
+      <ul className="legend" aria-label="Colores">
+        <li><i className="swatch" style={{ borderColor: "#a8a29e", background: "#fff" }} /> nodo</li>
+        <li><i className="swatch" style={{ borderColor: "#d97706", background: "#fffbeb" }} /> arista condicional</li>
+        <li><i className="swatch" style={{ borderColor: "#6d28d9", background: "#f5f3ff" }} /> interrupt, un gate</li>
+        <li><i className="swatch" style={{ borderColor: "#15803d", background: "#f0fdf4" }} /> inicio, cierre o fin</li>
+        <li><i className="swatch" style={{ borderColor: "#0f766e", background: "#ccfbf1" }} /> nodo actual del recorrido</li>
+      </ul>
+      <div className="graphwrap">
+        <svg viewBox="0 0 580 940" role="img" aria-label="Grafo de LangGraph de una tarea">
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="#78716c" />
+            </marker>
+            <marker id="arrowOn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 0 L 10 5 L 0 10 z" fill="#0f766e" />
+            </marker>
+          </defs>
+          {edges.map((edge, i) => {
+            const on = used(edge, mode)
+            const hot = on && walked.has(`${edge.from}>${edge.to}`)
+            return (
+              <g key={i} opacity={on ? 1 : 0.18}>
+                <path d={pathFor(edge)} fill="none" stroke={hot ? "#0f766e" : edge.kind === "cond" ? "#d97706" : "#a8a29e"}
+                  strokeWidth={hot ? 2.4 : 1.6} markerEnd={hot ? "url(#arrowOn)" : "url(#arrow)"} />
+              </g>
+            )
+          })}
+          {Object.entries(nodes).map(([id, n]) => {
+            const fill = id === current ? "#ccfbf1" : n.kind === "gate" ? "#f5f3ff" : n.kind === "cond" ? "#fffbeb" : n.kind === "end" ? "#f0fdf4" : "#fff"
+            const stroke = id === picked ? "#1c1917" : id === current ? "#0f766e" : n.kind === "gate" ? "#6d28d9" : n.kind === "cond" ? "#d97706" : n.kind === "end" ? "#15803d" : "#a8a29e"
+            return (
+              <g key={id} onClick={() => setPicked(id)} style={{ cursor: "pointer" }}>
+                <rect x={n.x} y={n.y} width={W} height={H} rx={n.kind === "end" ? 18 : 8} fill={fill} stroke={stroke} strokeWidth={id === picked ? 2.6 : 1.8} />
+                <text x={n.x + W / 2} y={n.y + 26} textAnchor="middle" fontSize="13" fontFamily="ui-sans-serif, system-ui, sans-serif">{n.title}</text>
+              </g>
+            )
+          })}
+        </svg>
+        <aside className="inspect" aria-live="polite">
+          <h2>Nodo {selected.title}</h2>
+          <p>{selected.text}</p>
+          <h2>Campos que escribe</h2>
+          <p className="chips">{selected.writes.map((f) => <code key={f}>{f}</code>)}</p>
+          <h2>Aristas que salen</h2>
+          {outgoing.length === 0 ? <p>Ninguna. Es el final del hilo.</p> : (
+            <ul>
+              {outgoing.map((e) => (
+                <li key={e.to + e.label}>
+                  {e.kind === "fixed" ? "fija" : "condicional"} → {e.to}{e.label ? ` · ${e.label}` : ""}
+                  {e.modes ? ` · ${e.modes.join(", ")}` : ""}
+                </li>
+              ))}
+            </ul>
+          )}
+          <h2>Estado de la tarea</h2>
+          <p>El grafo guarda TaskState. orq.db guarda otro estado, el de la fila de la tarea, después de cada tramo.</p>
+          <ul className="states">
+            {statuses.map(([name, tone, text]) => (
+              <li key={name}><b className={tone}>{name}</b> {text}</li>
+            ))}
+          </ul>
+          <h2>Cómo se reanuda</h2>
+          <p>
+            En un gate, interrupt() termina el proceso y la fila pasa a waiting_gate.
+            orq gate approve o reject reanuda el mismo thread_id. LangGraph vuelve a ejecutar el nodo del gate,
+            por eso ese nodo no escribe backlog.
+          </p>
+        </aside>
+      </div>
+    </main>
+  )
+}

@@ -20,14 +20,17 @@
   --end-edge: #15803d;
 }
 * { box-sizing: border-box; }
-body {
+html, body {
   margin: 0;
+  min-height: 100%;
   background: var(--paper);
   color: var(--ink);
   font: 16px/1.4 Georgia, "Iowan Old Style", Palatino, serif;
 }
 main { max-width: 1040px; margin: 0 auto; padding: 28px 18px 56px; }
 h1 { font-size: 1.7rem; font-weight: 600; margin: 0 0 6px; }
+.nav { margin: 0 0 10px; font-family: ui-sans-serif, system-ui, sans-serif; font-size: 0.85rem; }
+.nav a { color: #0f766e; }
 .lead { margin: 0 0 16px; max-width: 68ch; }
 .legend { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 0 0 18px; padding: 0; list-style: none; font-family: ui-sans-serif, system-ui, sans-serif; font-size: 0.8rem; }
 .legend li { display: flex; align-items: center; gap: 6px; }

@@ -1,3 +1,4 @@
+import Link from "next/link"
 import "./globals.css"
 
 function Node({ tone = "", kicker, title, text, children }) {
@@ -30,6 +31,7 @@ const after = [
 export default function Page() {
   return (
     <main>
+      <p className="nav"><Link href="/langgraph">Nodos, aristas y estado en LangGraph</Link></p>
       <h1>Cómo corre una tarea, y dónde entra el PO</h1>
       <p className="lead">
         El recorrido de la izquierda es el grafo que ya existe. El de la derecha empieza cuando
