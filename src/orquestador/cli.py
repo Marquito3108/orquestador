@@ -135,7 +135,7 @@ def parser() -> argparse.ArgumentParser:
 
     sub.add_parser("graph", help="grafo LangGraph en Mermaid")
 
-    tu = sub.add_parser("tui", help="panel en vivo: tareas, gates, backlog y eventos")
+    tu = sub.add_parser("tui", help="panel en vivo: tareas, gasto, gates, backlog y eventos")
     tu.add_argument("--project")
     tu.add_argument("--once", action="store_true", help="imprime una vez y sale")
     tu.add_argument("--autostart", choices=["on", "off"], help="abrirlo solo al usar el orquestador")

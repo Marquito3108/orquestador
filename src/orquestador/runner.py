@@ -118,8 +118,11 @@ class FakeRunner:
     def run(self, call: AgentCall) -> AgentResult:
         self.calls.append(call)
         script = self.scripts.get(call.role)
+        if isinstance(script, AgentResult):
+            return script
         if callable(script):
-            return AgentResult(output=script(call))
+            output = script(call)
+            return output if isinstance(output, AgentResult) else AgentResult(output=output)
         if isinstance(script, dict):
             return AgentResult(output=script)
         return AgentResult(output=DEFAULTS[call.role](call))

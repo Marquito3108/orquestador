@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     parent TEXT,
     jira_key TEXT,
     plan TEXT,
+    cost_usd REAL NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -54,7 +55,7 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_task ON events(task_id);
 """
-ADDED_TASK_COLUMNS = {"plan": "TEXT"}  # plan dado desde el chat (JSON); el planificador no se llama
+ADDED_TASK_COLUMNS = {"plan": "TEXT", "cost_usd": "REAL NOT NULL DEFAULT 0"}  # plan del chat; gasto acumulado en USD
 TERMINAL = ("done", "deferred", "rejected", "aborted", "failed")
 # question = pregunta abierta del plan · decision = requiere decidir (ADR, alcance) · deferred = tarea que full no pudo cerrar
 # followup = trabajo detectado fuera del alcance que requiere decisión · critical = motivo por el que full se detuvo
@@ -190,6 +191,11 @@ class Db:
         if not why:
             raise OrqError("cancelar exige el motivo (--reason)")
         self.set_status(task_id, "aborted", why)
+
+    def set_cost(self, task_id: str, cost_usd: float) -> None:
+        """Gasto acumulado de la tarea. No escribe evento: el TUI lo lee en cada refresco."""
+        with self.conn:
+            self.conn.execute("UPDATE tasks SET cost_usd = ? WHERE id = ?", (float(cost_usd), task_id))
 
     def set_status(self, task_id: str, status: str, detail: str = "", gate: dict | None = None) -> None:
         with self.conn:

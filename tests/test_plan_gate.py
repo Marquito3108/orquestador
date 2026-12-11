@@ -330,7 +330,7 @@ def test_p01_db_migration_adds_plan_column(orq_home):
     old.close()
     db = Db()
     try:
-        assert db.task("VIEJA")["plan"] is None
+        assert db.task("VIEJA")["plan"] is None and db.task("VIEJA")["cost_usd"] == 0
         db.create_task("NUEVA", "demo", "t", "r", "verify", plan=plan())
         assert json.loads(db.task("NUEVA")["plan"])["summary"] == "s"
     finally:

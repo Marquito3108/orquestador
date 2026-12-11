@@ -146,8 +146,10 @@ def build(ctx: Ctx, checkpointer) -> Any:
                                        cwd=Path(state["workdir"]), grant=grant_for(role, p), model=getattr(p.models, role),
                                        schema=schema, timeout_s=p.models.timeout_s, task_id=state["task_id"]))
         db.event(state["task_id"], role, json.dumps(res.output, ensure_ascii=False)[:2000])
-        _progress(state["task_id"], f"{role} terminó")
-        return res.output, state.get("cost_usd", 0.0) + res.cost_usd
+        cost = state.get("cost_usd", 0.0) + res.cost_usd
+        db.set_cost(state["task_id"], cost)
+        _progress(state["task_id"], f"{role} terminó · ${cost:.4f}")
+        return res.output, cost
 
     # ---------------------------------------------------------------- nodos
     def prepare(state: TaskState) -> dict:
@@ -262,7 +264,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
         for role in WRITERS:
             if role not in groups or (role != "implementer" and not groups[role]):
                 continue
-            if role == "implementer" and not groups[role] and any(groups[r] for r in WRITERS if r != role):
+            if role == "implementer" and not groups[role] and any(groups.get(r) for r in WRITERS if r != role):
                 continue
             before = set(ws.changed_files(wd, baseline, p.workspace.ignore))
             state = {**state, "cost_usd": cost}
@@ -511,6 +513,8 @@ def _sync(ctx: Ctx, graph, task_id: str) -> dict:
     status = values.get("status", "running")
     if not snap.next and status == "running":
         status = "failed"
+    if values.get("cost_usd") is not None:
+        ctx.db.set_cost(task_id, values["cost_usd"])
     ctx.db.set_status(task_id, status, values.get("detail", ""))
     return {"status": status, "gate": None, "values": values}
 

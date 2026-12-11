@@ -259,6 +259,27 @@ def test_tui_renders_tasks_gates_backlog(ctx_factory):
     assert "GATE-PLAN CRÍTICO" in text and "Backlog abierto (1)" in text and "orq gate approve G1" in text
 
 
+def test_agent_cost_reaches_the_task_and_the_tui(ctx_factory):
+    from orquestador.runner import AgentResult
+
+    def planner(call):
+        return AgentResult(output=plan(), cost_usd=0.1)
+
+    def impl(call):
+        writer()(call)
+        return AgentResult(output={"summary": "ok", "files": ["nuevo.py"]}, cost_usd=0.2)
+
+    ctx = ctx_factory({"planner": planner, "implementer": impl})
+    ctx.db.create_task("PAY", "demo", "t", "req", "full")
+    res = start(ctx, "PAY")
+    assert res["status"] == "done"
+    assert ctx.db.task("PAY")["cost_usd"] == pytest.approx(0.3)
+    out = Console(record=True, width=180)
+    out.print(tui.render(tui.snapshot()))
+    text = out.export_text()
+    assert "gasto $0.3000" in text and "$0.3000" in text
+
+
 def test_tui_shows_the_parent_of_a_derived_task(ctx_factory):
     ctx = ctx_factory()
     ctx.db.create_task("P1", "demo", "Padre", "req padre", "full")

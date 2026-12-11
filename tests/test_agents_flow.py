@@ -19,6 +19,14 @@ def test_owner_of_routes():
         "implementer": ["a.py"], "tester": ["tests/t.py"], "e2e": ["e2e/a.ts"], "devops": ["infra/main.tf"]}
 
 
+def test_plan_without_files_still_calls_the_implementer(ctx_factory):
+    ctx = ctx_factory({"planner": plan(files=[])})
+    ctx.db.create_task("Z0", "demo", "t", "req", "full")
+    res = start(ctx, "Z0")
+    assert res["status"] == "done", res.get("values", {}).get("detail")
+    assert "implementer" in [c.role for c in ctx.runner.calls]
+
+
 def test_full_calls_only_the_owners_of_the_plan(ctx_factory):
     ctx = ctx_factory({"planner": plan(files=["app.py", "tests/test_app.py", "Dockerfile"]), "implementer": writer("app.py")})
     ctx.db.create_task("Z1", "demo", "t", "req", "full")

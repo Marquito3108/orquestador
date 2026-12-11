@@ -1,4 +1,4 @@
-"""TUI de solo lectura: proyectos, tareas, gates pendientes, backlog y eventos, refrescados desde SQLite.
+"""TUI de solo lectura: proyectos, tareas, gasto, gates pendientes, backlog y eventos, refrescados desde SQLite.
 
 `ensure_running()` lo abre UNA vez en una terminal aparte al arrancar cualquier comando del orquestador (preferencia
 `tui_autostart` de `<ORQ_HOME>/settings.toml`; `ORQ_NO_TUI=1` lo desactiva).
@@ -133,10 +133,33 @@ def _ro(db: Path) -> sqlite3.Connection:
     return conn
 
 
+def _usd(value) -> str:
+    try:
+        return f"${float(value or 0):.4f}"
+    except (TypeError, ValueError):
+        return "$0.0000"
+
+
+def _row_cost(row) -> float:
+    try:
+        return float(row["cost_usd"] or 0)
+    except (IndexError, KeyError, TypeError, ValueError):
+        return 0.0
+
+
+def _spent(conn: sqlite3.Connection, where: str, args: list) -> float:
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}
+    if "cost_usd" not in cols:
+        return 0.0
+    row = conn.execute(f"SELECT COALESCE(SUM(cost_usd), 0) FROM tasks {where}", args).fetchone()
+    return float(row[0] or 0)
+
+
 def snapshot(project: str | None = None) -> dict:
     db = paths.domain_db()
+    empty = {"projects": [], "tasks": [], "gates": [], "backlog": [], "events": [], "spent": 0.0}
     if not db.exists():
-        return {"projects": [], "tasks": [], "gates": [], "backlog": [], "events": []}
+        return empty
     conn = _ro(db)
     try:
         where, args = ("WHERE project = ?", [project]) if project else ("", [])
@@ -147,7 +170,8 @@ def snapshot(project: str | None = None) -> dict:
         ewhere = "WHERE task_id IN (SELECT id FROM tasks WHERE project = ?)" if project else ""
         events = conn.execute(f"SELECT * FROM events {ewhere} ORDER BY id DESC LIMIT 15", args).fetchall()
         projects = conn.execute("SELECT * FROM projects ORDER BY slug").fetchall()
-        return {"projects": projects, "tasks": tasks, "gates": gates, "backlog": backlog, "events": events}
+        return {"projects": projects, "tasks": tasks, "gates": gates, "backlog": backlog, "events": events,
+                "spent": _spent(conn, where, args)}
     finally:
         conn.close()
 
@@ -182,15 +206,16 @@ def _status(value: str) -> Text:
 def render(snap: dict, project: str | None = None, height: int | None = None) -> Group:
     lim = _budget(height, len(snap["gates"]))
     header = Text(f"orq · {time.strftime('%H:%M:%S')} · {project or 'todos los proyectos'} · "
-                  f"{len(snap['projects'])} proyectos · Ctrl+C para cerrar", style="bold")
+                  f"{len(snap['projects'])} proyectos · gasto {_usd(snap.get('spent', 0))} · Ctrl+C para cerrar",
+                  style="bold")
     legend = Text.assemble(
         ("hecho ", "green"), ("en curso ", "cyan"), ("gate ", "yellow"),
         ("diferida ", "magenta"), ("pendiente ", "blue"), ("fallo ", "red"))
-    t = _table("Tarea", "Proyecto", "Modo", "Estado", "Padre", "Detalle")
+    t = _table("Tarea", "Proyecto", "Modo", "Estado", "Padre", "USD", "Detalle")
     for r in snap["tasks"][:lim["tasks"]]:
         style = STATUS_STYLE.get(r["status"], "")
         t.add_row(r["id"], r["project"], r["mode"], _status(r["status"]), r["parent"] or "-",
-                  (r["detail"] or "").replace("\n", " "), style=style)
+                  _usd(_row_cost(r)), (r["detail"] or "").replace("\n", " "), style=style)
     g = _table("Tarea", "Gate", "Hash", "Aprobar")
     for r in snap["gates"][:lim["gates"]]:
         gate = json.loads(r["pending_gate"] or "{}")
