@@ -18,7 +18,7 @@ from .errors import OrqError
 from . import tui
 from .graph import Ctx, autopilot, continue_full, mermaid, resume, start
 from .init import DefaultsAsker, RichAsker, run_init
-from . import lucene_index
+from . import code_graph, lucene_index
 from .intake import take
 from .jira import JiraClient
 from .prompts import normalize_plan
@@ -40,6 +40,10 @@ def parser() -> argparse.ArgumentParser:
     ix = sub.add_parser("index", help="reconstruye el índice Lucene de los documentos declarados en el perfil")
     ix.add_argument("--project")
     ix.add_argument("--query", help="busca en el índice y muestra los trozos")
+    mp = sub.add_parser("map", help="mapa de código Graphify (ADR 0018): construye o consulta el grafo bajo ORQ_HOME")
+    mp.add_argument("--project")
+    mp.add_argument("--force", action="store_true", help="reconstruye aunque el stamp no haya cambiado")
+    mp.add_argument("--query", help="pregunta al grafo (BFS acotado) y muestra el resultado")
     s = sub.add_parser("show", help="muestra el perfil de un proyecto")
     s.add_argument("--project")
 
@@ -253,6 +257,12 @@ def _show_profile(p: prof.ProjectProfile) -> None:
     j = p.jira
     console.print(f"Jira: {f'{j.host} ({j.write}), auto: etiqueta {j.auto_label!r} en modo {j.auto_mode}' if j.enabled else 'no'}")
     console.print("Índice Lucene: " + (", ".join(p.corpus) or "sin documentos declarados"))
+    cg = p.code_graph
+    if cg.enabled:
+        console.print(f"Mapa de código: sí (excluir pruebas: {'sí' if cg.exclude_tests else 'no'}"
+                      + (f"; ignore extra: {', '.join(cg.ignore)}" if cg.ignore else "") + ")")
+    else:
+        console.print("Mapa de código: no")
 
 
 NO_AUTOSTART = {"tui", "graph"}
@@ -298,6 +308,17 @@ def _dispatch(args, db: Db) -> int:
         if args.query:
             for hit in lucene_index.search(p, args.query):
                 console.print(f"[cyan]{hit['path']}[/] {hit['snippet']}")
+    elif args.cmd == "map":
+        p = prof.resolve(args.project)
+        if not p.code_graph.enabled:
+            console.print("Mapa deshabilitado en el perfil. Actívalo en `orq init --force` o edita `[code_graph]` "
+                          f"en {prof.paths.profile_path(p.slug)}.")
+            return 1
+        info = code_graph.sync(p, force=args.force)
+        console.print(f"Grafo: {info.get('nodes', 0)} nodos, {info.get('edges', 0)} edges"
+                      + (" (cache)" if info.get("cached") else "") + f" → {info.get('path')}")
+        if args.query:
+            console.print(code_graph.query(p, args.query))
     elif args.cmd == "task":
         return _task(args, db)
     elif args.cmd == "signals":

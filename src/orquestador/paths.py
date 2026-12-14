@@ -51,6 +51,20 @@ def index_dir(slug: str) -> Path:
     return p
 
 
+def code_graph_dir(slug: str) -> Path:
+    """Grafo Graphify del proyecto (ADR 0018). Uno por proyecto, no uno por worktree."""
+    p = home() / "code-graph" / slug
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def graphify_tool_dir() -> Path:
+    """Venv e instalación de Graphify del orquestador (no el del usuario)."""
+    p = home() / "tools" / "graphify"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
 def logs_dir() -> Path:
     p = home() / "logs"
     p.mkdir(parents=True, exist_ok=True)

@@ -67,7 +67,9 @@ incluye perfiles, `orq.db`, checkpoints, worktrees, logs de los agentes y ADR po
 .\orq.cmd tui --autostart off              # no abrirlo automáticamente
 .\orq.cmd adr list                         # ADR del diseño del orquestador
 .\orq.cmd adr list --project mi-proyecto   # decisiones del orquestador en ese proyecto
-.\orq.cmd graph                            # grafo en Mermaid
+.\orq.cmd graph                            # grafo LangGraph en Mermaid
+.\orq.cmd map --project mi-proyecto        # mapa de código Graphify (bajo ORQ_HOME)
+.\orq.cmd map --project mi-proyecto --query "how does auth reach vacantes"
 ```
 
 ## El TUI
@@ -85,20 +87,23 @@ desactiva en el init, con `tui --autostart off`, `--no-tui` o `ORQ_NO_TUI=1`.
    PHP, Ruby, Dart/Flutter, Swift, CMake, Terraform) con sus comandos build, test y lint. Se pueden editar, y en
    proyectos nuevos se pueden agregar componentes a mano. Los componentes con su propio `.git` se marcan como repos.
 4. **Archivos de convenciones** para los agentes (AGENTS.md, CLAUDE.md, README...).
-5. **Permisos**: perfil estricto, equilibrado o autónomo, más rutas de escritura, protegidas y secretas, comandos
+5. **Corpus Lucene** (opcional): specs y fuente de verdad escrita.
+6. **Permisos**: perfil estricto, equilibrado o autónomo, más rutas de escritura, protegidas y secretas, comandos
    permitidos, red y modos permitidos.
-6. **Modelos**: motor (`claude`, o `fake` para ensayos sin costo) y preset por rol. Por omisión `opusplan`: Opus
+7. **Modelos**: motor (`claude`, o `fake` para ensayos sin costo) y preset por rol. Por omisión `opusplan`: Opus
    planea; Sonnet implementa y revisa. También `opus`, `sonnet` o `personalizado`.
-7. **Git**:
+8. **Git**:
    - Aislamiento: `worktree` (rama `orq/<tarea>`, no toca tu copia de trabajo), `multi_repo` (un worktree por cada repo
      de componente que toca la tarea) o `in_place`. Si el proyecto no usa git, ofrece inicializarlo.
    - Si hace commit.
    - **Si puede subir cambios**: push solo de `orq/<tarea>`, nunca a la rama base; con qué remote y en qué modos. Por
      omisión no sube.
-8. **Jira**: sitio, correo, variable de entorno del token (el token nunca se guarda), proyectos, JQL de la bandeja,
+9. **Jira**: sitio, correo, variable de entorno del token (el token nunca se guarda), proyectos, JQL de la bandeja,
    etiqueta para que `auto` tome tickets solo, modo de esos tickets, permiso de escritura (solo leer, comentar, o
    comentar y mover) y una prueba de conexión opcional.
-9. **TUI**: si se abre solo en otra terminal.
+10. **Mapa de código (Graphify)**: instala Graphify bajo `ORQ_HOME` y construye el grafo AST del proyecto (calls/imports).
+    El explorador lo usa como contexto. No escribe el grafo dentro del repo; Obsidian no forma parte del runtime.
+11. **TUI**: si se abre solo en otra terminal.
 
 ## Diseño
 
@@ -110,6 +115,7 @@ Ver `docs/adr/` (ADR propios del orquestador). En resumen:
 - Los agentes corren aislados de la configuración personal de Claude: sin hooks, MCP ni skills del usuario (ADR 0010).
 - Git solo lo ejecuta el orquestador. Se commitea exactamente lo revisado; los artefactos de build y pruebas se ignoran.
 - Los ADR pertenecen solo al orquestador: no se leen ni se escriben ADR dentro de los proyectos.
+- Lucene indexa docs declarados (ADR 0017); Graphify indexa el mapa de código bajo `ORQ_HOME` (ADR 0018).
 
 ## Pruebas
 

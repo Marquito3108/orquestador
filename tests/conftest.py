@@ -20,6 +20,25 @@ def orq_home(tmp_path, monkeypatch):
     return home
 
 
+@pytest.fixture(autouse=True)
+def stub_code_graph_network(monkeypatch):
+    """El init no baja Graphify en cada prueba; los tests de code_graph reactivan sync/ensure si hace falta."""
+    monkeypatch.setattr("orquestador.code_graph.ensure_tool", lambda: Path(sys.executable))
+    monkeypatch.setattr(
+        "orquestador.code_graph.sync",
+        lambda profile, force=False: {
+            "nodes": 0, "edges": 0, "path": "", "skipped": not profile.code_graph.enabled, "cached": False,
+        },
+    )
+    monkeypatch.setattr("orquestador.init.code_graph.ensure_tool", lambda: Path(sys.executable))
+    monkeypatch.setattr(
+        "orquestador.init.code_graph.sync",
+        lambda profile, force=False: {
+            "nodes": 0, "edges": 0, "path": "", "skipped": not profile.code_graph.enabled, "cached": False,
+        },
+    )
+
+
 def git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, check=True,
                           capture_output=True, text=True).stdout

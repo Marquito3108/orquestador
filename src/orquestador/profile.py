@@ -207,6 +207,13 @@ class Jira(_Model):
         return self
 
 
+class CodeGraph(_Model):
+    """Mapa estructural del código vía Graphify (ADR 0018). El grafo vive en ORQ_HOME, no en el proyecto."""
+    enabled: bool = False
+    exclude_tests: bool = True
+    ignore: list[str] = []  # patrones extra estilo .graphifyignore (relativos al proyecto)
+
+
 class ProjectProfile(_Model):
     version: int = 1
     name: str
@@ -224,6 +231,7 @@ class ProjectProfile(_Model):
     gates: Gates = Gates()
     workspace: Workspace = Workspace()
     jira: Jira = Jira()
+    code_graph: CodeGraph = CodeGraph()
 
     @field_validator("root")
     @classmethod

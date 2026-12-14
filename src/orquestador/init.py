@@ -16,8 +16,9 @@ from .detect import Detection, detect
 from .errors import OrqError
 from .jira import JiraClient
 from .permissions import PROFILE_HELP, defaults
-from .profile import (ARCHITECTURES, MODE_HELP, MODEL_PRESET_HELP, MODEL_PRESETS, MODES, PERMISSION_PROFILES, Commands,
-                      Component, Jira, Models, Permissions, ProjectProfile, Workspace, save, slugify)
+from . import code_graph
+from .profile import (ARCHITECTURES, MODE_HELP, MODEL_PRESET_HELP, MODEL_PRESETS, MODES, PERMISSION_PROFILES, CodeGraph,
+                      Commands, Component, Jira, Models, Permissions, ProjectProfile, Workspace, save, slugify)
 from .tui import save_settings, settings
 
 
@@ -183,18 +184,21 @@ def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> P
 
     workspace, perms = _ask_git(ask, console, det, root, components, perms)
     jira = _ask_jira(ask, console, slug)
+    cg = _ask_code_graph(ask, console, architecture)
     _ask_tui(ask, console)
 
     profile = ProjectProfile(name=name, slug=slug, root=str(root), description=description, architecture=architecture,
                              architecture_notes=notes, languages=languages, components=components,
                              conventions=conventions, corpus=corpus, permissions=perms, models=models, gates=gates,
-                             workspace=workspace, jira=jira)
+                             workspace=workspace, jira=jira, code_graph=cg)
     path = save(profile)
     db = Db()
     try:
         db.upsert_project(slug, name, str(root), str(path))
     finally:
         db.close()
+    if cg.enabled:
+        _install_code_graph(profile, console)
     console.rule("[bold green]Listo")
     console.print(f"Perfil guardado en {path}")
     console.print(f"Siguiente: orq task new --project {slug} --mode verify --title \"...\" --requirement \"...\"")
@@ -256,6 +260,31 @@ def _ask_jira(ask: Asker, console: Console, slug: str) -> Jira:
         except OrqError as e:
             console.print(f"  [red]No se pudo conectar:[/] {e}")
     return cfg
+
+
+def _ask_code_graph(ask: Asker, console: Console, architecture: str) -> CodeGraph:
+    console.rule("[bold]Mapa de código (Graphify)")
+    console.print("  Lucene indexa specs y requerimientos. Graphify indexa la estructura del código (calls, imports)")
+    console.print("  bajo ORQ_HOME y se lo pasa al explorador. No escribe en el proyecto ni usa Obsidian en el runtime.")
+    default_on = architecture not in ("documentacion", "nuevo", "scripts")
+    if not ask.confirm("¿Instalar Graphify y construir el mapa de código para este proyecto?", default_on):
+        return CodeGraph(enabled=False)
+    exclude_tests = ask.confirm("¿Excluir pruebas del mapa (recomendado: menos ruido para el explorador)?", True)
+    extra = _csv(ask.text("Patrones extra a ignorar (como .graphifyignore, separados por coma; vacío = ninguno)", ""))
+    return CodeGraph(enabled=True, exclude_tests=exclude_tests, ignore=extra)
+
+
+def _install_code_graph(profile: ProjectProfile, console: Console) -> None:
+    console.rule("[bold]Instalando mapa de código")
+    try:
+        code_graph.ensure_tool()
+        console.print(f"  Graphify en {paths.graphify_tool_dir()}")
+        info = code_graph.sync(profile, force=True)
+        console.print(f"  Grafo: {info.get('nodes', 0)} nodos, {info.get('edges', 0)} edges → {info.get('path')}")
+        console.print("  Reconstruir o consultar: orq map --project " + profile.slug)
+    except OrqError as e:
+        console.print(f"  [yellow]Mapa pendiente:[/] {e}")
+        console.print(f"  El perfil quedó con code_graph.enabled; reintenta con: orq map --project {profile.slug}")
 
 
 def _ask_tui(ask: Asker, console: Console) -> None:

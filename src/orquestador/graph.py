@@ -31,7 +31,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from . import lucene_index, paths, prompts
+from . import code_graph, lucene_index, paths, prompts
 from . import workspace as ws
 from .adr import AdrStore
 from .db import Db
@@ -142,6 +142,8 @@ def build(ctx: Ctx, checkpointer) -> Any:
     def call(state: TaskState, role: str, prompt: str, schema: dict) -> tuple[dict, float]:
         _progress(state["task_id"], f"{role} empieza (tope {p.models.timeout_s}s)")
         prompt = lucene_index.attach(p, state.get("requirement", ""), prompt)
+        if role == "explorer":
+            prompt = code_graph.attach(p, state.get("requirement", ""), prompt)
         res = ctx.runner.run(AgentCall(role=role, prompt=prompt, system=prompts.system_prompt(role, p),
                                        cwd=Path(state["workdir"]), grant=grant_for(role, p), model=getattr(p.models, role),
                                        schema=schema, timeout_s=p.models.timeout_s, task_id=state["task_id"]))

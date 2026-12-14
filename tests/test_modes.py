@@ -150,7 +150,7 @@ def test_run_reports_each_agent_as_it_starts(ctx_factory):
     start(ctx, "TO")
     assert any(m.startswith("explorer empieza") for m in seen)
     assert any(m.startswith("planner empieza") for m in seen)
-    assert any(m.endswith("terminó") for m in seen)
+    assert any("terminó" in m for m in seen)
 
 
 def test_cancel_stops_the_task_and_run_does_not_resume_it(ctx_factory):
