@@ -71,7 +71,7 @@ def ensure_tool() -> Path:
         py = _venv_python(root)
     if not _tool_ok(py):
         proc = subprocess.run([str(py), "-m", "pip", "install", "--upgrade", PACKAGE],
-                              capture_output=True, text=True)
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
         if proc.returncode != 0:
             raise OrqError(f"no se pudo instalar {PACKAGE}: {proc.stderr.strip() or proc.stdout.strip()}")
         if not _tool_ok(py):
@@ -226,15 +226,19 @@ def _venv_python(root: Path) -> Path:
 
 def _tool_ok(py: Path) -> bool:
     try:
-        proc = subprocess.run([str(py), "-m", "graphify", "--help"], capture_output=True, text=True, timeout=60)
+        proc = subprocess.run([str(py), "-m", "graphify", "--help"], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         return False
     return proc.returncode == 0 and "extract" in (proc.stdout + proc.stderr)
 
 
 def _run(py: Path, args: list[str], cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    # Graphify writes UTF-8; decoding with the locale codec (cp1252 on Windows) kills the reader thread
+    # and leaves stdout as None. Ask the child for UTF-8 and decode it as such.
     return subprocess.run([str(py), "-m", "graphify", *args], cwd=cwd or Path.cwd(),
-                          capture_output=True, text=True, timeout=600)
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
+                          env={**os.environ, "PYTHONIOENCODING": "utf-8"})
 
 
 @contextmanager

@@ -1,6 +1,7 @@
 """ADR 0018: mapa Graphify bajo ORQ_HOME, instalable desde init, contexto al explorador."""
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -177,3 +178,16 @@ def test_sync_and_prompt_report_links(repo, ctx_factory, monkeypatch):
     text = code_graph._format(profile, "revisar app")
     assert "2 nodos, 1 edges" in text
     assert "app calls db" in text
+
+
+def test_run_decodes_graphify_output_as_utf8(tmp_path):
+    # Graphify writes UTF-8; on Windows the locale codec (cp1252) cannot decode bytes like 0x8d,
+    # the reader thread dies and stdout came back as None. Stray invalid bytes must not break it either.
+    fake = tmp_path / "graphify"
+    fake.mkdir()
+    (fake / "__main__.py").write_text(
+        "import sys\nsys.stdout.buffer.write('nodo č → '.encode('utf-8') + b'\\xff\\n')\n",
+        encoding="utf-8")
+    proc = code_graph._run(Path(sys.executable), ["query", "x"], cwd=tmp_path)
+    assert proc.returncode == 0
+    assert proc.stdout.startswith("nodo č → ")

@@ -220,6 +220,26 @@ def test_failed_agent_retries_the_same_step_and_keeps_the_worktree(ctx_factory, 
     assert "parcial.py" in branch_files(repo, "TO") and "nuevo.py" in branch_files(repo, "TO")
 
 
+def test_unexpected_crash_marks_failed_and_run_retries(ctx_factory, repo):
+    # A bug inside a node (not an OrqError) used to leave the task in `running`, and `orq run` refused it.
+    seen = {"n": 0}
+
+    def impl(call):
+        seen["n"] += 1
+        if seen["n"] == 1:
+            raise AttributeError("'NoneType' object has no attribute 'strip'")
+        writer()(call)
+        return {"summary": "ok", "files": ["nuevo.py"]}
+
+    ctx = ctx_factory({"planner": plan(), "implementer": impl})
+    ctx.db.create_task("TC", "demo", "t", "req", "full")
+    with pytest.raises(AttributeError):
+        start(ctx, "TC")
+    row = ctx.db.task("TC")
+    assert row["status"] == "failed" and "AttributeError" in row["detail"]
+    assert start(ctx, "TC")["status"] == "done" and seen["n"] == 2
+
+
 def test_run_reports_each_agent_as_it_starts(ctx_factory):
     seen = []
     ctx = ctx_factory({"planner": plan()})

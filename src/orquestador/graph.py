@@ -756,13 +756,18 @@ def _sync(ctx: Ctx, graph, task_id: str) -> dict:
     return {"status": status, "gate": None, "values": values}
 
 
+def _failure_detail(e: Exception) -> str:
+    """Any crash inside the graph leaves the task `failed` (retryable with `orq run`), never stuck in `running`."""
+    return str(e) if isinstance(e, OrqError) else f"{type(e).__name__}: {e}"
+
+
 def _invoke(ctx: Ctx, task_id: str, payload: Any) -> dict:
     with _Checkpointer() as cp:
         graph = build(ctx, cp)
         try:
             graph.invoke(payload, {"configurable": {"thread_id": task_id}})
-        except OrqError as e:
-            ctx.db.set_status(task_id, "failed", str(e))
+        except Exception as e:
+            ctx.db.set_status(task_id, "failed", _failure_detail(e))
             raise
         return _sync(ctx, graph, task_id)
 
@@ -844,8 +849,8 @@ def _resume_deferred(ctx: Ctx, task_id: str) -> dict:
             ctx.progress(task_id, "reabre la tarea deferred en el worktree que ya tenía")
         try:
             graph.invoke(None, config)
-        except OrqError as e:
-            ctx.db.set_status(task_id, "failed", str(e))
+        except Exception as e:
+            ctx.db.set_status(task_id, "failed", _failure_detail(e))
             raise
         return _sync(ctx, graph, task_id)
 
@@ -865,8 +870,8 @@ def _retry_failed(ctx: Ctx, task_id: str, detail: str) -> dict:
         ctx.db.set_status(task_id, "running", f"reintento desde {', '.join(nxt)}")
         try:
             graph.invoke(None, {"configurable": {"thread_id": task_id}})
-        except OrqError as e:
-            ctx.db.set_status(task_id, "failed", str(e))
+        except Exception as e:
+            ctx.db.set_status(task_id, "failed", _failure_detail(e))
             raise
         return _sync(ctx, graph, task_id)
 
