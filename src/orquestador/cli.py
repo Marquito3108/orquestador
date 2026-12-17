@@ -73,10 +73,10 @@ def parser() -> argparse.ArgumentParser:
     tc.add_argument("task_id")
     tc.add_argument("--reason", required=True)
 
-    sg = sub.add_parser("signals", help="señales de tareas derivadas; sale enseguida, no espera al run")
+    sg = sub.add_parser("signals", help="señales de derivadas: creada, en curso y estado final (done, failed, deferred…)")
     sg.add_argument("--project")
     sg.add_argument("--limit", type=int, default=20)
-    r = sub.add_parser("run", help="ejecuta una tarea hasta terminar o hasta un gate")
+    r = sub.add_parser("run", help="ejecuta una tarea, reintenta una failed y reabre una deferred en su worktree")
     r.add_argument("task_id")
 
     au = sub.add_parser("auto", help="modo full: ejecuta las tareas full pendientes (y las que el orquestador se lance)")
@@ -266,7 +266,7 @@ def _show_profile(p: prof.ProjectProfile) -> None:
     console.print(f"  escritura {perms.write_paths}\n  protegido {perms.protected_paths}\n  secreto {perms.secret_paths}")
     console.print(f"  comandos {perms.allowed_commands} ({'con argumentos' if perms.command_prefixes else 'exactos'})")
     console.print(f"Modelos ({p.models.preset}): {p.models.runner} · plan {p.models.planner} · "
-                  f"impl {p.models.implementer} · rev {p.models.reviewer}")
+                  f"po {p.models.po} · impl {p.models.implementer} · rev {p.models.reviewer}")
     console.print(f"Límites: reintentos {p.gates.max_retries} · tareas automáticas por corrida {p.gates.max_auto_tasks} "
                   f"· timeout de comandos {p.gates.command_timeout_s}s")
     per_role = ", ".join(f"{k} {v}s" for k, v in p.models.timeouts.items())
@@ -470,7 +470,8 @@ def _gate(args, db: Db) -> int:
     row = db.task(args.task_id)
     if args.gcmd == "show":
         if row["status"] != "waiting_gate":
-            console.print(f"{args.task_id} no espera ningún gate (estado {row['status']})")
+            extra = f" `orq run {args.task_id}` la reabre en su worktree." if row["status"] == "deferred" else ""
+            console.print(f"{args.task_id} no espera ningún gate (estado {row['status']}).{extra}")
             return 0
         gate = json.loads(row["pending_gate"])
         if args.json:

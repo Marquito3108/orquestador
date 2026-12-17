@@ -34,8 +34,8 @@ export default function Page() {
       <p className="nav"><Link href="/langgraph">Nodos, aristas y estado en LangGraph</Link></p>
       <h1>Cómo corre una tarea, y dónde entra el PO</h1>
       <p className="lead">
-        El recorrido de la izquierda es el grafo que ya existe. El de la derecha empieza cuando
-        ese grafo deja algo en el backlog. El PO no se inserta entre el plan y el código.
+        El recorrido de la izquierda es el grafo de la tarea. El PO no se inserta entre el plan y el
+        código: corre al anotar el backlog y consulta el índice y la solicitud antes de dejar la nota abierta.
       </p>
       <ul className="legend" aria-label="Colores">
         <li><i className="swatch" style={{ borderColor: "#a8a29e", background: "#fff" }} /> paso del grafo</li>
@@ -100,15 +100,16 @@ export default function Page() {
             </ul>
           </Node>
           <Down>un elemento abierto</Down>
-          <Node tone="po" kicker="propuesto" title="PO" text="No lo consulta la cascada para seguir. Corre al lado, cuando ya hay elementos abiertos.">
+          <Node tone="po" kicker="antes de dejarlo abierto" title="PO" text="Consulta Lucene y la solicitud que se ingresó. No lo consulta la cascada para seguir.">
             <ul>
-              <li>Vigente.</li>
-              <li>La fuente ya lo responde.</li>
-              <li>Sin respaldo en lo declarado.</li>
+              <li>Vigente: queda abierto.</li>
+              <li>La fuente ya lo responde: se cierra con esa nota.</li>
+              <li>Sin respaldo en lo declarado: se cierra con esa nota.</li>
+              <li>Un crítico, un aplazamiento o un fallo queda abierto.</li>
               <li>No frena implement, checks ni review.</li>
             </ul>
           </Node>
-          <Down>la nota queda en el elemento. Avanzar el backlog sí es manual.</Down>
+          <Down>lo que queda abierto lo mueve una persona.</Down>
           <Node tone="person" kicker="persona" title="promote o resolve" text="Hoy lo hace una persona. promote crea otra tarea. resolve cierra el elemento." />
         </section>
       </div>

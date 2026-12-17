@@ -154,6 +154,7 @@ class Models(_Model):
     e2e: str = "sonnet"
     devops: str = "sonnet"      # solo infraestructura
     reviewer: str = "sonnet"
+    po: str = "sonnet"          # decide si una nota del backlog sigue abierta
     timeout_s: int = 1200              # tope por llamada de agente
     timeouts: dict[str, int] = {}      # tope propio por rol (p. ej. {implementer = 2400, reviewer = 600})
     timeout_retries: int = Field(1, ge=0, le=3)  # veces que un agente cortado por tiempo continúa sobre lo que ya hizo
@@ -161,7 +162,7 @@ class Models(_Model):
     @field_validator("timeouts")
     @classmethod
     def _timeouts(cls, v: dict[str, int]) -> dict[str, int]:
-        roles = {"explorer", "planner", "ux", "implementer", "tester", "e2e", "devops", "reviewer"}
+        roles = {"explorer", "planner", "ux", "implementer", "tester", "e2e", "devops", "reviewer", "po"}
         bad = [k for k in v if k not in roles]
         if bad:
             raise ValueError(f"roles desconocidos en timeouts: {bad} (usa {', '.join(sorted(roles))})")

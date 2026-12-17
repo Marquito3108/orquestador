@@ -15,12 +15,17 @@ No hay tope de archivos por tarea: los cambios grandes se revisan por partes (AD
 El trabajo se reparte entre agentes. El explorador lee el proyecto, el planificador (Opus) arma el plan y, si hay interfaz,
 un validador de UX lo juzga. Tras aprobarlo, escriben por separado el implementador (código), el tester (pruebas), el de
 e2e y devops (infraestructura): cada uno solo en los archivos de su zona. El orquestador levanta el entorno (`setup`) y
-corre build, test, lint, e2e y audit (audit es consultivo). El
-revisor juzga el diff. En `verify` el flujo termina en el plan; en `supervised` una persona aprueba cada gate; en `full`
-el orquestador sigue y solo se detiene en lo crítico. Si un agente se pasa de su tope, continúa una vez sobre lo que ya
-escribió; si vuelve a pasarse, la tarea queda en `failed` y el mismo `orq run` reintenta ese paso sobre la rama que ya
-tenía. Cada reintento rehace solo las zonas implicadas en el fallo, y `gates.max_task_minutes` pone un tope de tiempo
-activo a la tarea (ADR 0024).
+corre build, test, lint, e2e y audit (audit es consultivo). El revisor juzga el diff. Antes de dejar una nota abierta en
+el backlog, el PO consulta la solicitud y el índice de specs: si la fuente ya la responde o no la respalda, la cierra. No
+decide si la tarea sigue, y nunca cierra un hueco de trazabilidad, algo fuera de alcance ni algo bloqueado (ADR 0028). En `verify` el flujo termina en el plan; en `supervised` una persona aprueba cada gate; en
+`full` el orquestador sigue y solo se detiene en lo crítico. Si un agente se pasa de su tope, continúa una vez sobre lo
+que ya escribió; si vuelve a pasarse, la tarea queda en `failed` y el mismo `orq run` reintenta ese paso sobre la rama
+que ya tenía. Cada reintento rehace solo las zonas implicadas en el fallo, y `gates.max_task_minutes` pone un tope de
+tiempo activo a la tarea (ADR 0024). Si se agotan los reintentos, queda en `deferred` con el trabajo sin commitear; el
+mismo `orq run` la reabre en ese worktree y vuelve a implementar con el motivo a la vista. Reabrirla, o aprobar un
+reintento en el GATE-HUMAN, reinicia la huella del fallo y el tope de tiempo cuenta desde ese momento. Una derivada es una tarea con los mismos estados.
+`orq signals` y `orq task status` dicen cuándo entra en curso y cuándo termina (`done`, `failed`, `deferred`,
+`waiting_gate`, `aborted`).
 
 Cada tarea tiene un id corto, `<n>-<título>` (`14-crear-contrasena`), y basta el número para cualquier comando:
 `orq run 14` (ADR 0023).
@@ -34,6 +39,10 @@ py -3.13 -m venv .venv
 
 El lanzador es `orq.cmd` en la raíz del repo, que usa el Python del `.venv`. `orq.exe` de `.venv\Scripts` puede estar
 bloqueado por la política del equipo. También funciona `python -m orquestador`.
+
+SQLite y LangGraph entran con ese `pip install`. No se piden otra vez en el init. Lucene necesita un JDK 21 (`java` y
+`javac`) ya instalado; si no está, el init avisa y puede seguir sin índice. Graphify no se instala a mano: el init
+pregunta y, si se acepta, lo baja solo (hace falta internet).
 
 Los datos van en `ORQ_HOME`. Por defecto es `%LOCALAPPDATA%\orq` en Windows y `~/.local/share/orq` en Linux/macOS, e
 incluye perfiles, `orq.db`, checkpoints, worktrees, logs de los agentes y ADR por proyecto.
@@ -97,9 +106,10 @@ desactiva en el init, con `tui --autostart off`, `--no-tui` o `ORQ_NO_TUI=1`.
    que levanta la BD o los servicios antes de las pruebas). Se pueden editar, y en proyectos nuevos se pueden agregar
    componentes a mano. Los componentes con su propio `.git` se marcan como repos.
 4. **Archivos de convenciones** para los agentes (AGENTS.md, CLAUDE.md, README...).
-5. **Corpus Lucene** (opcional): specs y fuente de verdad escrita. Con eso propone los **prefijos de ids** de la spec a
-   trazar, y cuáles son criterios que exigen prueba. Después pregunta lo de **calidad** que aplica al proyecto:
-   idioma y tamaños si hay interfaz, backend real si hay backend, y qué comandos solo avisan.
+5. **Corpus Lucene** (opcional): specs y fuente de verdad escrita. Si no hay JDK, el init lo dice y ofrece seguir con el
+   corpus vacío. Si hay documentos y JDK, baja Lucene y construye el índice al terminar. Con el corpus propone los
+   **prefijos de ids** de la spec a trazar, y cuáles son criterios que exigen prueba. Después pregunta lo de **calidad**
+   que aplica al proyecto: idioma y tamaños si hay interfaz, backend real si hay backend, y qué comandos solo avisan.
 6. **Permisos**: perfil estricto, equilibrado o autónomo, más rutas de escritura, protegidas y secretas, comandos
    permitidos, red y modos permitidos.
 7. **Modelos**: motor (`claude`, o `fake` para ensayos sin costo) y preset por rol. Por omisión `opusplan`: Opus

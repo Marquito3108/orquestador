@@ -72,7 +72,8 @@ def test_i04_cli_creates_numbered_ids_and_accepts_the_number(ctx_factory, capsys
 
 
 def test_i05_derived_tasks_get_their_own_number_and_keep_the_queue_order(ctx_factory):
-    planner = seq(plan(followups=[{"title": "Siguiente paso", "requirement": "r2", "needs_decision": False}]), plan())
+    planner = seq(plan(followups=[{"title": "Siguiente paso", "requirement": "r2", "needs_decision": False,
+                                   "files": ["siguiente.py"]}]), plan())
     ctx = ctx_factory({"planner": planner, "implementer": writer()})
     ctx.db.create_task("A1", "demo", "Primera", "r1", "full")
     ctx.db.create_task("A2", "demo", "Segunda", "r2", "full")

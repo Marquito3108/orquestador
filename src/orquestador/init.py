@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import posixpath
+import sqlite3
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ from rich.console import Console
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
-from . import paths
+from . import lucene_index, paths
 from .db import Db
 from .detect import Detection, detect
 from .errors import OrqError
@@ -180,6 +181,8 @@ def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> P
     root = root.resolve()
     if not root.is_dir():
         raise OrqError(f"no existe la carpeta {root}")
+    _require_runtime()
+    _show_runtime(console)
     det = detect(root)
     show_detection(console, det)
 
@@ -210,7 +213,16 @@ def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> P
     for c in components:
         languages += [lang for lang in c.languages if lang not in languages]
     conventions = _csv(ask.text("Archivos de convenciones para los agentes", ", ".join(det.conventions)))
+    java_ok, java_why = lucene_index.java_ready()
+    if not java_ok:
+        console.print(f"  [yellow]Lucene:[/] {java_why}. Si dejas el corpus vacío, el orquestador sigue sin índice.")
     corpus = _csv(ask.text("Documentos a indexar con Lucene (specs, requerimientos, fuente de verdad; rutas relativas)", ""))
+    if corpus and not java_ok:
+        if ask.confirm("¿Seguir sin índice Lucene y dejar el corpus vacío?", True):
+            console.print("  Corpus vacío. Instala un JDK 21 y vuelve a correr `orq init --force` para indexar.")
+            corpus = []
+        else:
+            raise OrqError(f"{java_why}. Instala un JDK 21 (java y javac) y vuelve a correr orq init")
     trace = _ask_trace(ask, console, root, corpus)
     quality = _ask_quality(ask, console, architecture, components)
 
@@ -272,6 +284,8 @@ def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> P
         db.close()
     if cg.enabled:
         _install_code_graph(profile, console)
+    if profile.corpus:
+        _install_lucene(profile, console)
     console.rule("[bold green]Listo")
     console.print(f"Perfil guardado en {path}")
     console.print(f"Siguiente: orq task new --project {slug} --mode verify --title \"...\" --requirement \"...\"")
@@ -339,12 +353,53 @@ def _ask_code_graph(ask: Asker, console: Console, architecture: str) -> CodeGrap
     console.rule("[bold]Mapa de código (Graphify)")
     console.print("  Lucene indexa specs y requerimientos. Graphify indexa la estructura del código (calls, imports)")
     console.print("  bajo ORQ_HOME y se lo pasa al explorador. No escribe en el proyecto ni usa Obsidian en el runtime.")
+    console.print("  Si aceptas, el orquestador instala Graphify solo (hace falta internet). Si no, trabaja sin mapa.")
     default_on = architecture not in ("documentacion", "nuevo", "scripts")
     if not ask.confirm("¿Instalar Graphify y construir el mapa de código para este proyecto?", default_on):
         return CodeGraph(enabled=False)
     exclude_tests = ask.confirm("¿Excluir pruebas del mapa (recomendado: menos ruido para el explorador)?", True)
     extra = _csv(ask.text("Patrones extra a ignorar (como .graphifyignore, separados por coma; vacío = ninguno)", ""))
     return CodeGraph(enabled=True, exclude_tests=exclude_tests, ignore=extra)
+
+
+def _require_runtime() -> None:
+    """SQLite y LangGraph no se preguntan: sin ellos el orquestador no puede abrir."""
+    problems = []
+    try:
+        sqlite3.connect(":memory:").close()
+    except sqlite3.Error as e:
+        problems.append(f"SQLite no responde en este Python ({e}). Reinstala Python 3.13 desde python.org.")
+    try:
+        import langgraph  # noqa: F401
+    except ImportError:
+        problems.append("LangGraph no está instalado. En el repo: "
+                        "py -3.13 -m venv .venv ; .venv\\Scripts\\python.exe -m pip install -e \".[dev]\"")
+    if problems:
+        raise OrqError(" ".join(problems))
+
+
+def _show_runtime(console: Console) -> None:
+    console.rule("[bold]Entorno")
+    console.print("  SQLite y LangGraph vienen con el orquestador: no se instalan en este paso.")
+    ok, why = lucene_index.java_ready()
+    if ok:
+        console.print(f"  Lucene: {why}. Los jars se bajan al guardar el perfil si declaras documentos.")
+    else:
+        console.print(f"  [yellow]Lucene:[/] {why}. El init puede seguir; el índice no se construye hasta tener JDK 21.")
+    console.print("  Graphify: opcional. Más adelante el init pregunta si lo instala solo.")
+
+
+def _install_lucene(profile: ProjectProfile, console: Console) -> None:
+    console.rule("[bold]Instalando índice Lucene")
+    try:
+        lucene_index.prepare()
+        docs = lucene_index.sync(profile)
+        console.print(f"  Indexados {len(docs)} documento(s) en {paths.index_dir(profile.slug)}")
+        if not docs:
+            console.print("  El corpus no tiene textos indexables (.md, .txt, .rst, .adoc).")
+    except OrqError as e:
+        console.print(f"  [yellow]Índice pendiente:[/] {e}")
+        console.print(f"  El perfil guardó el corpus. Reintenta con: orq index --project {profile.slug}")
 
 
 def _install_code_graph(profile: ProjectProfile, console: Console) -> None:

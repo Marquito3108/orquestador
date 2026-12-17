@@ -4,8 +4,14 @@
   supervised : prepare -> plan -> triage -> gate_plan(persona) -> implement -> checks -> review -> gate_close(persona)
                -> finalize. Reintentos agotados o violación de permisos -> human (persona).
   full       : igual que supervised, pero los gates se aprueban solos. Preguntas, ADR y trabajo fuera de alcance van al
-               backlog sin detenerse; reintentos agotados -> defer (backlog, la tarea queda `deferred`). Solo se detiene
+               backlog sin detenerse; reintentos agotados -> defer (backlog, la tarea queda `deferred`).
+               `orq run` la reabre en el mismo worktree. Solo se detiene
                en casos CRÍTICOS (plan de riesgo alto, rutas protegidas/secretas, violación de permisos).
+
+Antes de dejar una nota abierta, el PO consulta la solicitud y el índice de la fuente de verdad. Si ya la responden,
+o no tienen respaldo en lo declarado, la nota se cierra. Un crítico, un aplazamiento o un fallo queda abierto. El PO
+no decide si la tarea sigue. Un seguimiento de `full` solo se vuelve tarea si trae archivos, no está ya hecho
+ni duplicado, y el PO lo deja vigente. Al terminar, la derivada avisa su estado (`orq signals`).
 
 En el GATE-PLAN la persona (o el chat, con su ok) puede además pedir otro plan con observaciones (`revise`) o
 reemplazarlo por uno editado (`edit`): ambos vuelven a `plan -> triage -> gate_plan` con un hash nuevo, hasta
@@ -32,17 +38,22 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from . import code_graph, lessons, lucene_index, paths, prompts
+from . import code_graph, lessons, lucene_index, paths, po, prompts
 from . import trace as tr
 from . import workspace as ws
 from .adr import AdrStore
-from .db import Db
+from .db import TERMINAL, Db
 from .errors import AgentTimeout, OrqError
 from .jira import JiraClient
 from .owners import WRITERS, needs_ux, owner_of, split
 from .permissions import check_changes, grant_for, matches
 from .profile import CHECK_KINDS, Jira, ProjectProfile
 from .runner import AgentCall, Runner
+
+_DELETE_WORDS = {"borrar", "borra", "eliminar", "elimina", "quitar", "quita"}
+_CONDITIONAL = ("cuando exista", "cuando haya", "cuando se tenga", "cuando esté", "cuando este",
+                "una vez que exista", "aún no existe", "aun no existe", "todavía no existe", "todavia no existe")
+_OPEN_STATUSES = ("pending", "running", "waiting_gate", "deferred", "done")
 
 
 class TaskState(TypedDict, total=False):
@@ -71,6 +82,7 @@ class TaskState(TypedDict, total=False):
     handoff: list[dict]        # relevo de la última vuelta: qué hizo, verificó y no pudo cada escritor (ADR 0021)
     feedback_hash: str         # huella del último fallo: si se repite igual, se deja de reintentar
     retry_roles: list[str] | None  # zonas que la siguiente vuelta debe reescribir; None = todas (ADR 0024)
+    active_from: float         # active_s al reabrir o tras una decisión humana: el tope por tarea cuenta desde ahí (ADR 0028)
     changed: list[str]
     violations: list[str]
     checks: list[dict]
@@ -221,7 +233,11 @@ def build(ctx: Ctx, checkpointer) -> Any:
                 if extra == 0:
                     prompt += CONTINUE_WRITER if writes else CONTINUE_READER
         db.event(tid, role, json.dumps(res.output, ensure_ascii=False)[:2000])
-        cost = state.get("cost_usd", 0.0) + res.cost_usd
+        stored = 0.0
+        row = db.task(tid, required=False)
+        if row is not None:
+            stored = float(row["cost_usd"] or 0)
+        cost = max(stored, float(state.get("cost_usd") or 0.0)) + res.cost_usd
         db.set_cost(state["task_id"], cost)
         _progress(state["task_id"], f"{role} terminó · ${cost:.4f}")
         return res.output, cost
@@ -259,14 +275,16 @@ def build(ctx: Ctx, checkpointer) -> Any:
                     "trace_gaps": tr.plan_gaps(req, out, p)}
         fb = state.get("plan_feedback", "")
         dossier = state.get("dossier") or None
-        prompt = (prompts.planner_revision_prompt(req, state["mode"], state["plan"], fb, dossier) if fb
-                  else prompts.planner_prompt(req, state["mode"], dossier, tr.ids_in(req, p)))
+        abierto = _open_work(db, p.slug, state["task_id"])
+        prompt = (prompts.planner_revision_prompt(req, state["mode"], state["plan"], fb, dossier, abierto) if fb
+                  else prompts.planner_prompt(req, state["mode"], dossier, tr.ids_in(req, p), abierto))
         out, cost = call(state, "planner", prompt, prompts.PLAN_SCHEMA)
         gaps = tr.plan_gaps(req, out, p)
         if gaps:  # una sola vuelta automática: el planificador completa la traza antes de que nadie vea el plan
             _progress(state["task_id"], f"el plan deja {len(gaps)} id(s) sin cubrir; el planificador lo completa")
             out, cost = call({**state, "cost_usd": cost}, "planner",
-                             prompts.planner_revision_prompt(req, state["mode"], out, prompts.gaps_feedback(gaps), dossier),
+                             prompts.planner_revision_prompt(req, state["mode"], out, prompts.gaps_feedback(gaps),
+                                                             dossier, abierto),
                              prompts.PLAN_SCHEMA)
             gaps = tr.plan_gaps(req, out, p)
         return {**reset, "plan": out, "plan_hash": digest(out), "plan_by": "planner", "cost_usd": cost,
@@ -291,30 +309,30 @@ def build(ctx: Ctx, checkpointer) -> Any:
                 if r["kind"] == "critical":
                     db.resolve_backlog(r["id"], f"plan reemplazado (vuelta {state['plan_rounds']}, {state.get('plan_by')})")
         for reason in crit:
-            db.add_backlog(p.slug, tid, "critical", reason, json.dumps(pl, ensure_ascii=False))
+            po.admit(ctx, tid, "critical", reason, json.dumps(pl, ensure_ascii=False))
         ux_note = state.get("ux") or {}
         if ux_note.get("verdict") == "changes_needed":
             title = "UX pide cambios: " + (ux_note.get("summary") or "revisar la interfaz")
             if not any(r["kind"] == "decision" and r["title"] == title for r in open_items):
-                db.add_backlog(p.slug, tid, "decision", title)
+                po.admit(ctx, tid, "decision", title)
         asked = {r["title"] for r in open_items if r["kind"] == "question"}
         for q in pl.get("questions", []):
             if q not in asked:
-                db.add_backlog(p.slug, tid, "question", q, "Supuestos aplicados: " + "; ".join(pl.get("assumptions", [])))
+                po.admit(ctx, tid, "question", q, "Supuestos aplicados: " + "; ".join(pl.get("assumptions", [])))
         for gap in state.get("trace_gaps", []):
-            title = f"Hueco de trazabilidad: {gap}"
+            title = f"{po.GAP}{gap}"
             if title not in asked:
-                db.add_backlog(p.slug, tid, "question", title, "El plan sigue adelante sin cubrirlo (full).")
+                po.admit(ctx, tid, "question", title, "El plan sigue adelante sin cubrirlo (full).")
         for t in tr.out_of_scope(pl):
-            title = f"Fuera de alcance: {t['id']}"
+            title = f"{po.OUT_OF_SCOPE}{t['id']}"
             if title not in asked:
-                db.add_backlog(p.slug, tid, "question", title, t.get("detail", ""))
+                po.admit(ctx, tid, "question", title, t.get("detail", ""))
         upd: dict = {"critical": crit}
         adr = pl.get("adr", {})
         if adr.get("needed") and adr.get("title") and not state.get("adr"):
             rec = AdrStore.for_project(p.slug).create(adr["title"], adr.get("context", ""), adr.get("decision", ""),
                                                       origin=f"tarea {tid} (full)")
-            db.add_backlog(p.slug, tid, "decision", f"Revisar ADR {rec.number:04d}: {adr['title']}", str(rec.path))
+            po.admit(ctx, tid, "decision", f"Revisar ADR {rec.number:04d}: {adr['title']}", str(rec.path))
             upd["adr"] = str(rec.path)
         return upd
 
@@ -378,13 +396,16 @@ def build(ctx: Ctx, checkpointer) -> Any:
             for f in ws.changed_files(wd, baseline, p.workspace.ignore):
                 if f not in before and owner_of(f) != role:
                     violations.append(f"{f}: lo cambió {role} y esa ruta es de {owner_of(f)}")
+        removed = ws.remove_planned(wd, state.get("plan", {}).get("remove") or [])
+        if removed:
+            _progress(state["task_id"], "quitó " + ", ".join(removed))
         blocked = [f"{h['role']}: {b}" for h in handoff for b in h["blocked"]]
         if blocked and state["mode"] == "full":
             seen = {r["title"] for r in db.backlog(p.slug) if r["task_id"] == state["task_id"]}
             for b in blocked:
-                if f"Bloqueado: {b}"[:300] not in seen:
-                    db.add_backlog(p.slug, state["task_id"], "question", f"Bloqueado: {b}",
-                                   "Un agente no pudo hacerlo en su zona; la tarea siguió.")
+                if f"{po.BLOCKED}{b}"[:300] not in seen:
+                    po.admit(ctx, state["task_id"], "question", f"{po.BLOCKED}{b}",
+                             "Un agente no pudo hacerlo en su zona; la tarea siguió.")
         changed = ws.changed_files(wd, baseline, p.workspace.ignore)
         return {"baseline": baseline, "changed": changed, "handoff": handoff,
                 "violations": violations + check_changes(p.permissions, changed), "cost_usd": cost}
@@ -424,8 +445,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
             return {"retries": stop, "feedback_hash": fp, "retry_roles": roles,
                     "detail": f"{what}: el mismo fallo se repitió dos vueltas seguidas (intento {n})"}
         budget = p.gates.max_task_minutes
-        row = db.task(state["task_id"], required=False)
-        used = float(row["active_s"]) / 60 if row else 0.0
+        used = max(active_seconds(db, state["task_id"]) - float(state.get("active_from") or 0.0), 0.0) / 60
         if budget and used >= budget and n <= p.gates.max_retries:
             _progress(state["task_id"], f"{what}: la tarea ya usó {used:.0f} de {budget} min; se deja de reintentar")
             return {"retries": stop, "feedback_hash": fp, "retry_roles": roles,
@@ -479,7 +499,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
     def escalate(state: TaskState) -> dict:
         """full: una violación de permisos es crítica. Se registra (una sola vez) antes de esperar a la persona."""
         for v in state.get("violations", []):
-            db.add_backlog(p.slug, state["task_id"], "critical", f"violación de permisos: {v}")
+            po.admit(ctx, state["task_id"], "critical", f"violación de permisos: {v}")
         return {"detail": "violación de permisos"}
 
     def human(state: TaskState) -> dict:
@@ -491,15 +511,17 @@ def build(ctx: Ctx, checkpointer) -> Any:
             return {"status": "aborted", "detail": f"intervención humana: {why}"}
         viol = "\n".join(f"- Revierte o justifica: {v}" for v in state.get("violations", []))
         return {"retries": 0, "violations": [], "detail": "reintento aprobado", "feedback_hash": "", "retry_roles": None,
+                "active_from": active_seconds(db, state["task_id"]),
                 "feedback": "\n".join(x for x in (state.get("feedback", ""), viol, decision.get("feedback", "")) if x)}
 
     def defer(state: TaskState) -> dict:
         """full: no se pudo cerrar en los reintentos permitidos. No se detiene a nadie: queda en el backlog."""
         wd = _wd(state)
         where = f"rama(s) {', '.join(wd.branches)} en {wd.path}" if wd.isolated else "copia de trabajo"
-        db.add_backlog(p.slug, state["task_id"], "deferred", f"No se cerró: {state['title']}",
+        po.admit(ctx, state["task_id"], "deferred", f"No se cerró: {state['title']}",
                        f"{state.get('detail', '')}\nÚltimas observaciones:\n{state.get('feedback', '')}\nCambios en {where}.")
-        detail = f"enviada al backlog tras {state.get('retries', 0)} intentos"
+        why = (state.get("detail") or "").strip()
+        detail = f"enviada al backlog tras {state.get('retries', 0)} intentos" + (f": {why}" if why else "")
         evidence = _evidence(state, "deferred")
         _jira_report(state, f"[orq] La tarea quedó en el backlog del orquestador: {detail}.")
         return {"status": "deferred", "detail": detail, "evidence": evidence}
@@ -528,7 +550,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
                 client.transition(key)
             db.event(state["task_id"], "jira", f"{key}: comentado" + (" y movido" if transition else ""))
         except OrqError as e:
-            db.add_backlog(p.slug, state["task_id"], "decision", f"No se pudo actualizar {key} en Jira", str(e))
+            po.admit(ctx, state["task_id"], "decision", f"No se pudo actualizar {key} en Jira", str(e))
 
     def gate_close(state: TaskState) -> dict:
         if state["mode"] == "full":
@@ -562,13 +584,13 @@ def build(ctx: Ctx, checkpointer) -> Any:
         wd = _wd(state)
         clipped = state.get("review", {}).get("clipped", [])
         if clipped and mode == "full":
-            db.add_backlog(p.slug, tid, "decision", f"Revisar a mano {len(clipped)} archivo(s) demasiado grandes",
+            po.admit(ctx, tid, "decision", f"Revisar a mano {len(clipped)} archivo(s) demasiado grandes",
                            "\n".join(clipped))
         if mode == "full":
             for c in state.get("checks", []):
                 if c.get("advisory") and not c["ok"]:
-                    db.add_backlog(p.slug, tid, "decision", f"{c['kind']} de {c['component']} con avisos: `{c['cmd']}`",
-                                   c.get("tail", "")[-3000:])
+                    po.admit(ctx, tid, "decision", f"{c['kind']} de {c['component']} con avisos: `{c['cmd']}`",
+                             c.get("tail", "")[-3000:])
         upd["evidence"] = _evidence(state, "done")
         commits = (ws.commit(wd, f"{tid}: {state['title']}", state.get("changed", []))
                    if p.permissions.git != "none" and wd.isolated else [])
@@ -595,24 +617,55 @@ def build(ctx: Ctx, checkpointer) -> Any:
 
     def _followups(state: TaskState, followups: list[dict]) -> list[str]:
         spawned: list[str] = []
-        for i, f in enumerate(followups):
+        changed = [_rel(f) for f in state.get("changed") or []]
+        abierto = _open_work(db, p.slug, state["task_id"])
+        siblings = [r for r in db.tasks(p.slug) if r["id"] != state["task_id"] and r["status"] != "aborted"]
+        for f in followups:
             title, req = f.get("title", "").strip(), f.get("requirement", "").strip()
+            files = [_rel(x) for x in f.get("files") or [] if isinstance(x, str) and x.strip()]
             if not title:
                 continue
             auto = state["mode"] == "full" and not f.get("needs_decision") and "full" in p.permissions.modes \
                 and len(spawned) < p.gates.max_auto_tasks
-            if auto:
-                child = db.new_task_id(title)
-                db.create_task(child, p.slug, title,
-                               derived_requirement(state["task_id"], state["title"], state.get("requirement", ""),
-                                                   req or title),
-                               "full", parent=state["task_id"])
-                spawned.append(child)
-                _progress(state["task_id"], f"DERIVADA {child} creada: {title}. Padre {state['task_id']}.")
-            else:
-                db.add_backlog(p.slug, state["task_id"], "followup", title, req)
+            if not auto:
+                po.admit(ctx, state["task_id"], "followup", title, req)
                 _progress(state["task_id"], f"backlog: {title}")
+                continue
+            why = _followup_block(title, req, files, changed, siblings)
+            if why == "nota":
+                po.admit(ctx, state["task_id"], "followup", title, req or title)
+                _progress(state["task_id"], f"backlog: {title}")
+                continue
+            if why:
+                _discard_followup(state["task_id"], title, why)
+                continue
+            try:
+                verdict = po.review(ctx, state["task_id"], "followup", title, "", req,
+                                    derived={"files": files, "changed": changed, "open_work": abierto})
+            except OrqError as e:
+                db.event(state["task_id"], "po", f"no disponible, el seguimiento se crea igual: {e}")
+                verdict = None
+            if verdict is not None and verdict.cost_usd:
+                row = db.task(state["task_id"], required=False)
+                if row is not None:
+                    db.set_cost(state["task_id"], float(row["cost_usd"] or 0) + verdict.cost_usd)
+            if verdict is not None and not verdict.open:
+                _discard_followup(state["task_id"], title, f"PO ({verdict.verdict}): {verdict.reason or 'no sigue'}")
+                continue
+            child = db.new_task_id(title)
+            db.create_task(child, p.slug, title,
+                           derived_requirement(state["task_id"], state["title"], state.get("requirement", ""),
+                                               req or title),
+                           "full", parent=state["task_id"])
+            spawned.append(child)
+            siblings.append({"id": child, "title": title, "status": "pending", "plan": None})
+            _progress(state["task_id"], f"DERIVADA {child} creada: {title}. Padre {state['task_id']}.")
         return spawned
+
+    def _discard_followup(task_id: str, title: str, why: str) -> None:
+        text = f"DERIVADA descartada ({why}): {title}. Padre {task_id}."
+        db.event(task_id, "signal", text)
+        _progress(task_id, text)
 
     # ---------------------------------------------------------------- rutas
     def after_triage(state: TaskState) -> str:
@@ -691,6 +744,7 @@ def _sync(ctx: Ctx, graph, task_id: str) -> dict:
     if pending:
         gate = pending[0]
         ctx.db.set_status(task_id, "waiting_gate", f"GATE-{gate['gate']} pendiente (hash {gate['hash'][:8]})", gate)
+        _announce_child(ctx, task_id, "waiting_gate")
         return {"status": "waiting_gate", "gate": gate, "values": values}
     status = values.get("status", "running")
     if not snap.next and status == "running":
@@ -698,6 +752,7 @@ def _sync(ctx: Ctx, graph, task_id: str) -> dict:
     if values.get("cost_usd") is not None:
         ctx.db.set_cost(task_id, values["cost_usd"])
     ctx.db.set_status(task_id, status, values.get("detail", ""))
+    _announce_child(ctx, task_id, status)
     return {"status": status, "gate": None, "values": values}
 
 
@@ -716,6 +771,8 @@ def start(ctx: Ctx, task_id: str) -> dict:
     row = ctx.db.task(task_id)
     if row["status"] == "failed":
         return _retry_failed(ctx, task_id, row["detail"])
+    if row["status"] == "deferred":
+        return _resume_deferred(ctx, task_id)
     if row["status"] != "pending":
         raise OrqError(f"la tarea {task_id} está en {row['status']}: usa `orq gate` para reanudarla")
     if row["mode"] not in ctx.profile.permissions.modes:
@@ -741,6 +798,8 @@ def continue_full(ctx: Ctx, task_id: str, decision: dict) -> dict:
     row = ctx.db.task(task_id)
     if row["mode"] != "full":
         raise OrqError(f"`gate continue` solo existe en modo full (la tarea {task_id} es {row['mode']})")
+    if row["status"] == "deferred":
+        raise OrqError(f"la tarea {task_id} está deferred, no en un gate: `orq run {task_id}` la reabre en su worktree")
     if row["status"] != "waiting_gate":
         raise OrqError(f"la tarea {task_id} no espera ningún gate (estado {row['status']})")
     reason = str(decision.get("reason") or "").strip()
@@ -751,9 +810,44 @@ def continue_full(ctx: Ctx, task_id: str, decision: dict) -> dict:
         raise OrqError(f"el hash {decision.get('hash')!r} no es el del GATE-{gate.get('gate')} pendiente "
                        f"({gate.get('hash', '')[:8]})")
     evidence = {k: gate[k] for k in ("gate", "critical", "violations", "warnings", "reason", "feedback") if gate.get(k)}
-    ctx.db.add_backlog(row["project"], task_id, "decision", reason, json.dumps(evidence, ensure_ascii=False))
+    po.admit(ctx, task_id, "decision", reason, json.dumps(evidence, ensure_ascii=False))
     return resume(ctx, task_id, {"decision": "approve", "hash": decision["hash"], "by": decision.get("by") or "chat",
                                  "feedback": reason})
+
+
+def _resume_deferred(ctx: Ctx, task_id: str) -> dict:
+    """defer ya llegó a END. orq run vuelve a implementar en el mismo worktree, con los reintentos en cero.
+
+    No crea otra tarea ni otro worktree: el diff sin commitear sigue ahí. Si la carpeta ya no existe, se dice y no se toca el checkpoint."""
+    with _Checkpointer() as cp:
+        graph = build(ctx, cp)
+        config = {"configurable": {"thread_id": task_id}}
+        snap = graph.get_state(config)
+        values = snap.values or {}
+        workdir = values.get("workdir")
+        if not workdir or not Path(workdir).is_dir():
+            where = f" ({workdir})" if workdir else ""
+            raise OrqError(f"la tarea {task_id} quedó deferred y su worktree ya no está{where}")
+        prev = (values.get("feedback") or "").strip()
+        graph.update_state(config, {
+            "status": "running",
+            "retries": 0,
+            "feedback_hash": "",       # una reapertura es una decisión humana: la huella del fallo se reinicia
+            "retry_roles": None,       # y se vuelven a abrir todas las zonas (ADR 0021 y 0024)
+            "active_from": active_seconds(ctx.db, task_id),  # el tope por tarea cuenta desde la reapertura (ADR 0028)
+            "feedback": "\n\n".join(p for p in (prev, reopen_note(values.get("detail") or "")) if p),
+        }, as_node="isolate")
+        po.admit(ctx, task_id, "decision", f"Reapertura de {task_id}",
+                 "Se reabre la tarea deferred sobre el worktree que ya tenía.")
+        ctx.db.set_status(task_id, "running", "reapertura de deferred")
+        if ctx.progress:
+            ctx.progress(task_id, "reabre la tarea deferred en el worktree que ya tenía")
+        try:
+            graph.invoke(None, config)
+        except OrqError as e:
+            ctx.db.set_status(task_id, "failed", str(e))
+            raise
+        return _sync(ctx, graph, task_id)
 
 
 def _retry_failed(ctx: Ctx, task_id: str, detail: str) -> dict:
@@ -767,7 +861,7 @@ def _retry_failed(ctx: Ctx, task_id: str, detail: str) -> dict:
         nxt = [str(n) for n in (snap.next or ())]
         if not nxt:
             raise OrqError(f"la tarea {task_id} falló ({detail}) y no quedó a mitad de un paso: hay que crear otra")
-        ctx.db.add_backlog(ctx.profile.slug, task_id, "decision", f"Reintento tras fallo en {', '.join(nxt)}", detail)
+        po.admit(ctx, task_id, "decision", f"Reintento tras fallo en {', '.join(nxt)}", detail)
         ctx.db.set_status(task_id, "running", f"reintento desde {', '.join(nxt)}")
         try:
             graph.invoke(None, {"configurable": {"thread_id": task_id}})
@@ -781,6 +875,8 @@ def resume(ctx: Ctx, task_id: str, decision: dict) -> dict:
     """Reanuda un gate. Una decisión mal formada o sobre un hash viejo se rechaza ANTES de tocar la tarea: el gate sigue
     pendiente y se puede volver a decidir."""
     row = ctx.db.task(task_id)
+    if row["status"] == "deferred":
+        raise OrqError(f"la tarea {task_id} está deferred, no en un gate: `orq run {task_id}` la reabre en su worktree")
     if row["status"] != "waiting_gate":
         raise OrqError(f"la tarea {task_id} no espera ningún gate (estado {row['status']})")
     gate = json.loads(row["pending_gate"] or "{}")
@@ -802,6 +898,70 @@ def resume(ctx: Ctx, task_id: str, decision: dict) -> dict:
     return _invoke(ctx, task_id, Command(resume=decision))
 
 
+def _rel(path: str) -> str:
+    return path.replace("\\", "/").strip().lstrip("./")
+
+
+def active_seconds(db: Db, task_id: str) -> float:
+    row = db.task(task_id, required=False)
+    return float(row["active_s"] or 0) if row else 0.0
+
+
+def reopen_note(why: str) -> str:
+    """Lo que recibe el implementador al reabrir una deferred. Si se atascó repitiendo el mismo fallo, se le pide otro
+    enfoque: volver a intentar lo mismo es lo que la dejó deferred."""
+    note = ("La tarea se reabrió después de quedar deferred. El trabajo del worktree se conserva. Corrige lo que falta."
+            + (f"\nQuedó deferred por: {why.strip()}" if why.strip() else ""))
+    if "mismo fallo" in why:
+        note += ("\nLas vueltas anteriores repitieron el mismo fallo: no repitas ese enfoque. Lee el error completo, busca "
+                 "la causa en el código que lo produce y cambia la estrategia; si la causa está fuera de tu zona, dilo en "
+                 "`blocked`.")
+    return note
+
+
+def _open_work(db: Db, slug: str, task_id: str) -> str:
+    rows = [r for r in db.tasks(slug) if r["id"] != task_id and r["status"] in _OPEN_STATUSES]
+    return "\n".join(f"- [{r['status']}] {r['title']}" for r in rows[-40:])
+
+
+def _stored_files(row) -> set[str]:
+    if not row["plan"]:
+        return set()
+    try:
+        data = json.loads(row["plan"])
+    except json.JSONDecodeError:
+        return set()
+    return {_rel(f) for f in data.get("files", []) if isinstance(f, str) and f.strip()}
+
+
+def _followup_block(title: str, requirement: str, files: list[str], changed: list[str], siblings) -> str | None:
+    """None si puede nacer como tarea. 'nota' si va al backlog. Cualquier otro texto la descarta."""
+    head = title.casefold().split(None, 1)[:1]
+    if head and head[0] in _DELETE_WORDS:
+        return "es un borrado: lo hace la tarea que tiene el archivo"
+    text = f"{title}\n{requirement}".casefold()
+    if not files or any(mark in text for mark in _CONDITIONAL):
+        return "nota"
+    if set(files) <= set(changed):
+        return "ya quedó en el diff de esta tarea"
+    folded = " ".join(title.casefold().split())
+    for other in siblings:
+        if " ".join(other["title"].casefold().split()) == folded:
+            return f"ya existe como {other['id']} ({other['status']})"
+        other_files = _stored_files(other)
+        if other_files and set(files) <= other_files:
+            return f"sus archivos ya están en {other['id']} ({other['status']})"
+    return None
+
+
+def _announce_child(ctx: Ctx, task_id: str, status: str) -> None:
+    if status not in (*TERMINAL, "waiting_gate") or not ctx.progress:
+        return
+    row = ctx.db.task(task_id, required=False)
+    if row and row["parent"]:
+        ctx.progress(task_id, f"DERIVADA {task_id} {status}: {row['title']}. Padre {row['parent']}.")
+
+
 def derived_requirement(parent_id: str, parent_title: str, parent_requirement: str, followup: str) -> str:
     """La derivada guarda su pedido y el requerimiento de la tarea que la originó, para no arrancar sin ese hilo."""
     parts = [p for p in (followup.strip(), f"Tarea padre {parent_id}: {parent_title}".strip(),
@@ -821,7 +981,7 @@ def autopilot(ctx: Ctx, max_tasks: int | None = None, on_result=None) -> list[tu
         try:
             pull_auto(ctx.db, ctx.profile, ctx.jira_factory(ctx.profile.jira))
         except OrqError as e:
-            ctx.db.add_backlog(ctx.profile.slug, None, "critical", "no se pudieron leer los tickets de Jira", str(e))
+            po.admit(ctx, None, "critical", "no se pudieron leer los tickets de Jira", str(e))
     modes = {"full", ctx.profile.jira.auto_mode} if ctx.profile.jira.enabled else {"full"}
     while len(done) < max(limit, 1):
         rows = [r for r in ctx.db.pending(ctx.profile.slug) if r["mode"] in modes]
@@ -831,7 +991,7 @@ def autopilot(ctx: Ctx, max_tasks: int | None = None, on_result=None) -> list[tu
         try:
             res = start(ctx, tid)
         except OrqError as e:
-            ctx.db.add_backlog(ctx.profile.slug, tid, "critical", f"falló la ejecución: {e}")
+            po.admit(ctx, tid, "critical", f"falló la ejecución: {e}")
             res = {"status": "failed", "gate": None, "values": {"detail": str(e)}}
         done.append((tid, res))
         if on_result:

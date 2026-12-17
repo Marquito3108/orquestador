@@ -145,6 +145,23 @@ def test_t05_out_of_scope_is_never_silent_in_full(ctx_factory):
     assert rows and rows[0]["detail"] == "falta el contrato"
 
 
+def test_t05b_po_cannot_close_trace_records(ctx_factory):
+    """ADR 0028: que el id esté en la spec no responde un hueco; el PO lo ve, pero no lo cierra ni lo reescribe."""
+    def po(call):
+        po.calls.append(call)
+        return {"verdict": "resuelta", "title": "ignorar", "detail": "la spec ya lo dice", "reason": "está en la spec"}
+    po.calls = []
+    pl = plan(traces=[{"id": "US-088", "how": "out_of_scope", "detail": "falta el contrato"}])
+    ctx = ctx_factory({"planner": pl, "implementer": writer(), "po": po})
+    ctx.db.create_task("TR5B", "demo", "t", "Implementar REQ-010 y US-088", "full")
+    assert start(ctx, "TR5B")["status"] == "done"
+    rows = {r["title"]: r for r in ctx.db.backlog("demo") if r["task_id"] == "TR5B"}
+    assert any(t.startswith("Hueco de trazabilidad: REQ-010") for t in rows)
+    assert rows["Fuera de alcance: US-088"]["detail"] == "falta el contrato"
+    assert "ignorar" not in rows
+    assert any("Fuera de alcance: US-088" in c.prompt for c in po.calls)  # sí pasó por el PO (ADR 0025)
+
+
 def test_t06_normalize_plan_validates_traces():
     out = prompts.normalize_plan(plan(traces=[{"id": " ac-1 ", "how": "test"}]))
     assert out["traces"] == [{"id": "AC-1", "how": "test", "detail": ""}]

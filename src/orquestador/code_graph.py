@@ -187,17 +187,34 @@ def _root_stamp(root: Path) -> str:
     return f"fs:{h.hexdigest()}"
 
 
+def _rows(raw) -> list:
+    if isinstance(raw, dict):
+        return list(raw.values())
+    if isinstance(raw, list):
+        return raw
+    return []
+
+
 def _stats(gj: Path) -> dict:
+    """Cuenta nodos y aristas de graph.json.
+
+    Graphify serializa el grafo como node-link de NetworkX: las aristas van en
+    ``links``. Otras versiones usan ``edges``. Se usa la primera clave con filas
+    para no contar dos veces el mismo grafo.
+    """
     try:
         data = json.loads(gj.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {"nodes": 0, "edges": 0}
-    nodes = data.get("nodes") or data.get("Nodes") or []
-    edges = data.get("edges") or data.get("Edges") or []
-    if isinstance(nodes, dict):
-        nodes = list(nodes.values())
-    if isinstance(edges, dict):
-        edges = list(edges.values())
+    if not isinstance(data, dict):
+        return {"nodes": 0, "edges": 0}
+    nodes = _rows(data.get("nodes") or data.get("Nodes"))
+    edges: list = []
+    for key in ("edges", "Edges", "links", "Links"):
+        rows = _rows(data.get(key))
+        if rows:
+            edges = rows
+            break
     return {"nodes": len(nodes), "edges": len(edges)}
 
 

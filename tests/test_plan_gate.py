@@ -282,7 +282,7 @@ def test_c02_chat_plan_cannot_skip_critical(ctx_factory):
     ctx.db.create_task("C2", "demo", "t", "req", "full", plan=plan(files=["poetry.lock"]))
     res = start(ctx, "C2")
     assert res["status"] == "waiting_gate" and res["gate"]["critical"]
-    assert roles(ctx) == []
+    assert roles(ctx) == ["po"]  # el plan del chat no llama al planificador; el crítico sí pasa por el PO
 
 
 def test_c03_chat_plan_verify(ctx_factory, repo):

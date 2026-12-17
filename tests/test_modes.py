@@ -3,6 +3,7 @@ import subprocess
 import pytest
 from conftest import plan, writer
 
+from orquestador import paths
 from orquestador.adr import AdrStore
 from orquestador.errors import OrqError
 from orquestador.graph import autopilot, continue_full, resume, start
@@ -26,7 +27,7 @@ def test_verify_only_analyzes_and_proposes(ctx_factory, repo):
     ctx.db.create_task("V1", "demo", "Analizar", "req", "verify")
     res = start(ctx, "V1")
     assert res["status"] == "done" and res["gate"] is None
-    assert [c.role for c in ctx.runner.calls] == ["explorer", "planner"]
+    assert [c.role for c in ctx.runner.calls] == ["explorer", "planner", "po"]
     assert not (repo / "nuevo.py").exists()
     assert [r["kind"] for r in ctx.db.backlog("demo")] == ["followup"]  # verify propone; no lanza tareas
     assert ctx.db.pending("demo") == []
@@ -74,7 +75,8 @@ def test_supervised_exhausted_retries_go_to_human(ctx_factory):
 def test_full_self_approves_and_sends_decisions_to_backlog(ctx_factory, repo):
     ctx = ctx_factory({"planner": plan(risk="medium", files=["a.py", "b.py", "c.py", "d.py"],
                                        questions=["¿Formato de fechas?"], assumptions=["ISO 8601"],
-                                       followups=[{"title": "Hacer B", "requirement": "rb", "needs_decision": False},
+                                       followups=[{"title": "Hacer B", "requirement": "rb", "needs_decision": False,
+                                                   "files": ["otro.py"]},
                                                   {"title": "Elegir proveedor", "requirement": "rp", "needs_decision": True}],
                                        adr={"needed": True, "title": "Usar ISO", "context": "c", "decision": "d"}),
                        "implementer": writer()})
@@ -88,6 +90,47 @@ def test_full_self_approves_and_sends_decisions_to_backlog(ctx_factory, repo):
     assert ctx.db.task(child[0])["requirement"] == "rb\n\nTarea padre F1: Hacer A\n\nreq"
     assert len(AdrStore.for_project("demo").list()) == 1  # el ADR se crea una sola vez
     assert "nuevo.py" in branch_files(repo, "F1")
+
+
+def test_full_drops_followups_that_are_not_executable(ctx_factory):
+    ctx = ctx_factory({"planner": plan(followups=[
+        {"title": "Real", "requirement": "hacer otro", "needs_decision": False, "files": ["otro.py"]},
+        {"title": "Stack de la spec", "requirement": "definir stack", "needs_decision": False},
+        {"title": "Borrar los stubs", "requirement": "ya no sirven", "needs_decision": False, "files": ["stub.py"]},
+        {"title": "Validar envoy", "requirement": "cuando exista el pipeline", "needs_decision": False,
+         "files": ["ci.yml"]},
+        {"title": "Persistencia", "requirement": "guardar", "needs_decision": False, "files": ["p.py"]},
+        {"title": "Ya escrita", "requirement": "el archivo", "needs_decision": False, "files": ["nuevo.py"]},
+        {"title": "Premisa falsa", "requirement": "REQ-151 no es ese campo", "needs_decision": False,
+         "files": ["z.py"]},
+    ]), "implementer": writer(), "po": _po_followups})
+    ctx.db.create_task("YA", "demo", "Persistencia", "ya", "full")
+    ctx.db.create_task("F7", "demo", "Padre", "req", "full")
+    res = start(ctx, "F7")
+    assert res["status"] == "done"
+    assert [c["title"] for c in ctx.db.children("F7")] == ["Real"]
+    open_titles = [r["title"] for r in ctx.db.backlog("demo")]
+    assert "Stack de la spec" in open_titles and "Validar envoy" in open_titles
+    discarded = [e["detail"] for e in ctx.db.events("F7") if e["detail"].startswith("DERIVADA descartada")]
+    assert any("Borrar los stubs" in d for d in discarded)
+    assert any("Persistencia" in d and "YA" in d for d in discarded)
+    assert any("Ya escrita" in d for d in discarded)
+    assert any("Premisa falsa" in d and "sin_respaldo" in d for d in discarded)
+    assert any("Persistencia" in c.prompt for c in ctx.runner.calls if c.role == "planner")
+
+
+def _po_followups(call):
+    if "Seguimiento que se volvería una tarea" in call.prompt and "Premisa falsa" in call.prompt:
+        return {"verdict": "sin_respaldo", "title": "", "detail": "", "reason": "la premisa no se sostiene"}
+    return {"verdict": "vigente", "title": "", "detail": "", "reason": "trabajo concreto"}
+
+
+def test_remove_happens_in_the_same_task(ctx_factory, repo):
+    ctx = ctx_factory({"planner": plan(remove=["app.py"]), "implementer": writer()})
+    ctx.db.create_task("F8", "demo", "t", "req", "full")
+    assert start(ctx, "F8")["status"] == "done"
+    names = branch_files(repo, "F8")
+    assert "nuevo.py" in names and "app.py" not in names
 
 
 def test_full_stops_only_on_critical(ctx_factory):
@@ -105,6 +148,41 @@ def test_full_defers_instead_of_stopping(ctx_factory):
     res = start(ctx, "F3")
     assert res["status"] == "deferred" and res["gate"] is None
     assert [r["kind"] for r in ctx.db.backlog("demo")] == ["deferred"]
+
+
+def test_deferred_run_reopens_the_same_worktree(ctx_factory, repo):
+    reviews = {"n": 0}
+
+    def review(call):
+        reviews["n"] += 1
+        if reviews["n"] <= 2:
+            return {"approved": False, "summary": "no", "findings": []}
+        return {"approved": True, "summary": "ok", "findings": []}
+
+    ctx = ctx_factory({"planner": plan(), "implementer": writer(), "reviewer": review})
+    ctx.db.create_task("F4", "demo", "t", "req", "full")
+    res = start(ctx, "F4")
+    assert res["status"] == "deferred"
+    assert "nuevo.py" not in branch_files(repo, "F4")
+    with pytest.raises(OrqError, match="orq run F4"):
+        resume(ctx, "F4", {"decision": "approve", "hash": "abcd1234"})
+    res = start(ctx, "F4")
+    assert res["status"] == "done" and reviews["n"] == 3
+    assert "nuevo.py" in branch_files(repo, "F4")
+    titles = [r["title"] for r in ctx.db.backlog("demo")]
+    assert any(t.startswith("Reapertura de F4") for t in titles)
+
+
+def test_deferred_without_worktree_is_not_reopened(ctx_factory, repo):
+    ctx = ctx_factory({"planner": plan(), "implementer": writer(),
+                       "reviewer": {"approved": False, "summary": "no", "findings": []}})
+    ctx.db.create_task("F6", "demo", "t", "req", "full")
+    assert start(ctx, "F6")["status"] == "deferred"
+    subprocess.run(["git", "worktree", "remove", "--force", str(paths.worktrees_dir("demo") / "F6")],
+                   cwd=repo, check=True)
+    with pytest.raises(OrqError, match="worktree ya no está"):
+        start(ctx, "F6")
+    assert ctx.db.task("F6")["status"] == "deferred"
 
 
 def test_full_chat_continues_and_the_reason_goes_to_the_backlog(ctx_factory, repo):
@@ -189,7 +267,8 @@ def test_autopilot_runs_spawned_tasks_and_skips_critical(ctx_factory):
     def planner(call):
         calls["n"] += 1
         if calls["n"] == 1:
-            return plan(followups=[{"title": "Siguiente", "requirement": "r2", "needs_decision": False}])
+            return plan(followups=[{"title": "Siguiente", "requirement": "r2", "needs_decision": False,
+                                    "files": ["siguiente.py"]}])
         if calls["n"] == 2:
             return plan(risk="high")
         return plan(files=["otro.py"])
@@ -207,3 +286,4 @@ def test_autopilot_runs_spawned_tasks_and_skips_critical(ctx_factory):
     assert child["requirement"] == "r2\n\nTarea padre A1: Primera\n\nr1"
     signals = ctx.db.signals("demo")
     assert any(s["detail"].startswith(f"DERIVADA {child['id']} en curso") and "Padre A1" in s["detail"] for s in signals)
+    assert any(s["detail"] == f"DERIVADA {child['id']} done: {child['title']}. Padre A1." for s in signals)

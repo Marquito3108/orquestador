@@ -66,6 +66,20 @@ def search(profile: ProjectProfile, query: str, limit: int = 5) -> list[dict]:
     return hits
 
 
+def excerpts(profile: ProjectProfile, query: str, limit: int = 5) -> str:
+    """Trozos del índice para una consulta. Vacío si el perfil no declara documentos."""
+    if not profile.corpus or not query.strip() or not documents(profile):
+        return ""
+    try:
+        hits = search(profile, query, limit)
+    except OrqError as e:
+        return f"{MARKER} (índice no disponible: {e})"
+    text = _format(hits)
+    if text:
+        return text
+    return MARKER + " (índice Lucene; la consulta no devolvió trozos)"
+
+
 def attach(profile: ProjectProfile, requirement: str, prompt: str) -> str:
     """Pega al prompt los trozos del índice que hablan del requerimiento. Sin corpus, no arranca la JVM."""
     if MARKER in prompt or not profile.corpus:
@@ -126,6 +140,22 @@ def _ensure(profile: ProjectProfile, docs: list[tuple[str, Path]]) -> Path:
     shutil.rmtree(bodies, ignore_errors=True)
     stamp_file.write_text(stamp, encoding="utf-8")
     return idx
+
+
+def java_ready() -> tuple[bool, str]:
+    """Lucene corre en una JVM propia. Hacen falta `java` y `javac` (JDK 21) ya instalados."""
+    missing = [name for name in ("java", "javac") if not shutil.which(name)]
+    if missing:
+        return False, "falta " + " y ".join(missing) + " (JDK 21)"
+    return True, "JDK listo"
+
+
+def prepare() -> None:
+    """Baja los jars y compila el índice. El init lo llama cuando el proyecto declara corpus."""
+    ok, why = java_ready()
+    if not ok:
+        raise OrqError(f"{why}. Sin JDK el índice Lucene no arranca")
+    _classpath()
 
 
 def _lib() -> Path:

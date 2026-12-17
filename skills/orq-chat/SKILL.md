@@ -70,6 +70,9 @@ interfaz, y tras aprobarlo escriben por separado el implementador (código), el 
   Un agente que se pasa de su tope continúa solo una vez sobre lo que ya escribió (`se pasó de …s: sigue`); no
   hagas nada. Si aun así queda en `failed`, no crees otra tarea: `... run <id>` reintenta ese paso
   en la misma rama y el mismo worktree, y el motivo queda en el backlog.
+  Una `deferred` se reabre con `... run <id>` en su worktree, con la huella del fallo y el tope de tiempo en cero. No
+  la reabras por tu cuenta: repórtala con su motivo y reábrela solo si el usuario lo pide o aporta algo nuevo (una
+  decisión, un dato, un archivo). Reabrirla sin nada nuevo repite el mismo fallo.
   Al terminar reporta tareas hechas (rama, commit y si se subió), las derivadas, las `deferred` y el backlog abierto.
   Las tareas derivadas siguen corriendo solas. Para no perder el hilo, no esperes a que acabe la cadena: consulta
   `... signals --project <p>` (sale enseguida). Cada línea `DERIVADA <id> creada` o `DERIVADA <id> en curso` es el
