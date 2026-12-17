@@ -7,6 +7,10 @@
                backlog sin detenerse; reintentos agotados -> defer (backlog, la tarea queda `deferred`). Solo se detiene
                en casos CRÍTICOS (plan de riesgo alto, rutas protegidas/secretas, violación de permisos).
 
+Antes de dejar una nota abierta, el PO consulta la solicitud y el índice de la fuente de verdad. Si ya la responden,
+o no tienen respaldo en lo declarado, la nota se cierra. Un crítico, un aplazamiento o un fallo queda abierto. El PO
+no decide si la tarea sigue.
+
 En el GATE-PLAN la persona (o el chat, con su ok) puede además pedir otro plan con observaciones (`revise`) o
 reemplazarlo por uno editado (`edit`): ambos vuelven a `plan -> triage -> gate_plan` con un hash nuevo, hasta
 `gates.max_plan_revisions` vueltas. Un plan dado desde el chat (`task new --plan-file`) entra por el mismo nodo `plan`
@@ -31,7 +35,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from . import code_graph, lucene_index, paths, prompts
+from . import code_graph, lucene_index, paths, po, prompts
 from . import workspace as ws
 from .adr import AdrStore
 from .db import Db
@@ -148,7 +152,11 @@ def build(ctx: Ctx, checkpointer) -> Any:
                                        cwd=Path(state["workdir"]), grant=grant_for(role, p), model=getattr(p.models, role),
                                        schema=schema, timeout_s=p.models.timeout_s, task_id=state["task_id"]))
         db.event(state["task_id"], role, json.dumps(res.output, ensure_ascii=False)[:2000])
-        cost = state.get("cost_usd", 0.0) + res.cost_usd
+        stored = 0.0
+        row = db.task(state["task_id"], required=False)
+        if row is not None:
+            stored = float(row["cost_usd"] or 0)
+        cost = max(stored, float(state.get("cost_usd") or 0.0)) + res.cost_usd
         db.set_cost(state["task_id"], cost)
         _progress(state["task_id"], f"{role} terminó · ${cost:.4f}")
         return res.output, cost
@@ -208,22 +216,22 @@ def build(ctx: Ctx, checkpointer) -> Any:
                 if r["kind"] == "critical":
                     db.resolve_backlog(r["id"], f"plan reemplazado (vuelta {state['plan_rounds']}, {state.get('plan_by')})")
         for reason in crit:
-            db.add_backlog(p.slug, tid, "critical", reason, json.dumps(pl, ensure_ascii=False))
+            po.admit(ctx, tid, "critical", reason, json.dumps(pl, ensure_ascii=False))
         ux_note = state.get("ux") or {}
         if ux_note.get("verdict") == "changes_needed":
             title = "UX pide cambios: " + (ux_note.get("summary") or "revisar la interfaz")
             if not any(r["kind"] == "decision" and r["title"] == title for r in open_items):
-                db.add_backlog(p.slug, tid, "decision", title)
+                po.admit(ctx, tid, "decision", title)
         asked = {r["title"] for r in open_items if r["kind"] == "question"}
         for q in pl.get("questions", []):
             if q not in asked:
-                db.add_backlog(p.slug, tid, "question", q, "Supuestos aplicados: " + "; ".join(pl.get("assumptions", [])))
+                po.admit(ctx, tid, "question", q, "Supuestos aplicados: " + "; ".join(pl.get("assumptions", [])))
         upd: dict = {"critical": crit}
         adr = pl.get("adr", {})
         if adr.get("needed") and adr.get("title") and not state.get("adr"):
             rec = AdrStore.for_project(p.slug).create(adr["title"], adr.get("context", ""), adr.get("decision", ""),
                                                       origin=f"tarea {tid} (full)")
-            db.add_backlog(p.slug, tid, "decision", f"Revisar ADR {rec.number:04d}: {adr['title']}", str(rec.path))
+            po.admit(ctx, tid, "decision", f"Revisar ADR {rec.number:04d}: {adr['title']}", str(rec.path))
             upd["adr"] = str(rec.path)
         return upd
 
@@ -325,7 +333,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
     def escalate(state: TaskState) -> dict:
         """full: una violación de permisos es crítica. Se registra (una sola vez) antes de esperar a la persona."""
         for v in state.get("violations", []):
-            db.add_backlog(p.slug, state["task_id"], "critical", f"violación de permisos: {v}")
+            po.admit(ctx, state["task_id"], "critical", f"violación de permisos: {v}")
         return {"detail": "violación de permisos"}
 
     def human(state: TaskState) -> dict:
@@ -343,7 +351,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
         """full: no se pudo cerrar en los reintentos permitidos. No se detiene a nadie: queda en el backlog."""
         wd = _wd(state)
         where = f"rama(s) {', '.join(wd.branches)} en {wd.path}" if wd.isolated else "copia de trabajo"
-        db.add_backlog(p.slug, state["task_id"], "deferred", f"No se cerró: {state['title']}",
+        po.admit(ctx, state["task_id"], "deferred", f"No se cerró: {state['title']}",
                        f"{state.get('detail', '')}\nÚltimas observaciones:\n{state.get('feedback', '')}\nCambios en {where}.")
         detail = f"enviada al backlog tras {state.get('retries', 0)} intentos"
         _jira_report(state, f"[orq] La tarea quedó en el backlog del orquestador: {detail}.")
@@ -361,7 +369,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
                 client.transition(key)
             db.event(state["task_id"], "jira", f"{key}: comentado" + (" y movido" if transition else ""))
         except OrqError as e:
-            db.add_backlog(p.slug, state["task_id"], "decision", f"No se pudo actualizar {key} en Jira", str(e))
+            po.admit(ctx, state["task_id"], "decision", f"No se pudo actualizar {key} en Jira", str(e))
 
     def gate_close(state: TaskState) -> dict:
         if state["mode"] == "full":
@@ -392,7 +400,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
         wd = _wd(state)
         clipped = state.get("review", {}).get("clipped", [])
         if clipped and mode == "full":
-            db.add_backlog(p.slug, tid, "decision", f"Revisar a mano {len(clipped)} archivo(s) demasiado grandes",
+            po.admit(ctx, tid, "decision", f"Revisar a mano {len(clipped)} archivo(s) demasiado grandes",
                            "\n".join(clipped))
         commits = (ws.commit(wd, f"{tid}: {state['title']}", state.get("changed", []))
                    if p.permissions.git != "none" and wd.isolated else [])
@@ -430,7 +438,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
                 spawned.append(child)
                 _progress(state["task_id"], f"DERIVADA {child} creada: {title}. Padre {state['task_id']}.")
             else:
-                db.add_backlog(p.slug, state["task_id"], "followup", title, req)
+                po.admit(ctx, state["task_id"], "followup", title, req)
                 _progress(state["task_id"], f"backlog: {title}")
         return spawned
 
@@ -571,7 +579,7 @@ def continue_full(ctx: Ctx, task_id: str, decision: dict) -> dict:
         raise OrqError(f"el hash {decision.get('hash')!r} no es el del GATE-{gate.get('gate')} pendiente "
                        f"({gate.get('hash', '')[:8]})")
     evidence = {k: gate[k] for k in ("gate", "critical", "violations", "warnings", "reason", "feedback") if gate.get(k)}
-    ctx.db.add_backlog(row["project"], task_id, "decision", reason, json.dumps(evidence, ensure_ascii=False))
+    po.admit(ctx, task_id, "decision", reason, json.dumps(evidence, ensure_ascii=False))
     return resume(ctx, task_id, {"decision": "approve", "hash": decision["hash"], "by": decision.get("by") or "chat",
                                  "feedback": reason})
 
@@ -587,7 +595,7 @@ def _retry_failed(ctx: Ctx, task_id: str, detail: str) -> dict:
         nxt = [str(n) for n in (snap.next or ())]
         if not nxt:
             raise OrqError(f"la tarea {task_id} falló ({detail}) y no quedó a mitad de un paso: hay que crear otra")
-        ctx.db.add_backlog(ctx.profile.slug, task_id, "decision", f"Reintento tras fallo en {', '.join(nxt)}", detail)
+        po.admit(ctx, task_id, "decision", f"Reintento tras fallo en {', '.join(nxt)}", detail)
         ctx.db.set_status(task_id, "running", f"reintento desde {', '.join(nxt)}")
         try:
             graph.invoke(None, {"configurable": {"thread_id": task_id}})
@@ -641,7 +649,7 @@ def autopilot(ctx: Ctx, max_tasks: int | None = None, on_result=None) -> list[tu
         try:
             pull_auto(ctx.db, ctx.profile, ctx.jira_factory(ctx.profile.jira))
         except OrqError as e:
-            ctx.db.add_backlog(ctx.profile.slug, None, "critical", "no se pudieron leer los tickets de Jira", str(e))
+            po.admit(ctx, None, "critical", "no se pudieron leer los tickets de Jira", str(e))
     modes = {"full", ctx.profile.jira.auto_mode} if ctx.profile.jira.enabled else {"full"}
     while len(done) < max(limit, 1):
         rows = [r for r in ctx.db.pending(ctx.profile.slug) if r["mode"] in modes]
@@ -651,7 +659,7 @@ def autopilot(ctx: Ctx, max_tasks: int | None = None, on_result=None) -> list[tu
         try:
             res = start(ctx, tid)
         except OrqError as e:
-            ctx.db.add_backlog(ctx.profile.slug, tid, "critical", f"falló la ejecución: {e}")
+            po.admit(ctx, tid, "critical", f"falló la ejecución: {e}")
             res = {"status": "failed", "gate": None, "values": {"detail": str(e)}}
         done.append((tid, res))
         if on_result:

@@ -248,7 +248,7 @@ def _show_profile(p: prof.ProjectProfile) -> None:
     console.print(f"  escritura {perms.write_paths}\n  protegido {perms.protected_paths}\n  secreto {perms.secret_paths}")
     console.print(f"  comandos {perms.allowed_commands} ({'con argumentos' if perms.command_prefixes else 'exactos'})")
     console.print(f"Modelos ({p.models.preset}): {p.models.runner} · plan {p.models.planner} · "
-                  f"impl {p.models.implementer} · rev {p.models.reviewer}")
+                  f"po {p.models.po} · impl {p.models.implementer} · rev {p.models.reviewer}")
     console.print(f"Límites: reintentos {p.gates.max_retries} · tareas automáticas por corrida {p.gates.max_auto_tasks} "
                   f"· timeout de comandos {p.gates.command_timeout_s}s")
     push = (f"sube a {p.workspace.remote} en {', '.join(perms.push_modes)}" if perms.git == "push_branch"

@@ -151,12 +151,17 @@ def _fake_ux(call: AgentCall) -> dict:
     return {"verdict": "ok", "summary": ""}
 
 
+def _fake_po(call: AgentCall) -> dict:
+    return {"verdict": "vigente", "title": "", "detail": "", "reason": "sin objeción (runner fake)"}
+
+
 def _fake_noop(call: AgentCall) -> dict:
     return {"summary": "sin cambios", "files": []}
 
 
-DEFAULTS = {"explorer": _fake_explore, "planner": _fake_plan, "ux": _fake_ux, "implementer": _fake_impl,
-            "tester": _fake_noop, "e2e": _fake_noop, "devops": _fake_noop, "reviewer": _fake_review}
+DEFAULTS = {"explorer": _fake_explore, "planner": _fake_plan, "ux": _fake_ux, "po": _fake_po,
+            "implementer": _fake_impl, "tester": _fake_noop, "e2e": _fake_noop, "devops": _fake_noop,
+            "reviewer": _fake_review}
 
 
 def make_runner(profile: ProjectProfile) -> Runner:

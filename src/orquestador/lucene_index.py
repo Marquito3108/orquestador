@@ -66,6 +66,20 @@ def search(profile: ProjectProfile, query: str, limit: int = 5) -> list[dict]:
     return hits
 
 
+def excerpts(profile: ProjectProfile, query: str, limit: int = 5) -> str:
+    """Trozos del índice para una consulta. Vacío si el perfil no declara documentos."""
+    if not profile.corpus or not query.strip() or not documents(profile):
+        return ""
+    try:
+        hits = search(profile, query, limit)
+    except OrqError as e:
+        return f"{MARKER} (índice no disponible: {e})"
+    text = _format(hits)
+    if text:
+        return text
+    return MARKER + " (índice Lucene; la consulta no devolvió trozos)"
+
+
 def attach(profile: ProjectProfile, requirement: str, prompt: str) -> str:
     """Pega al prompt los trozos del índice que hablan del requerimiento. Sin corpus, no arranca la JVM."""
     if MARKER in prompt or not profile.corpus:

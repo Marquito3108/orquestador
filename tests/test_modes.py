@@ -26,7 +26,7 @@ def test_verify_only_analyzes_and_proposes(ctx_factory, repo):
     ctx.db.create_task("V1", "demo", "Analizar", "req", "verify")
     res = start(ctx, "V1")
     assert res["status"] == "done" and res["gate"] is None
-    assert [c.role for c in ctx.runner.calls] == ["explorer", "planner"]
+    assert [c.role for c in ctx.runner.calls] == ["explorer", "planner", "po"]
     assert not (repo / "nuevo.py").exists()
     assert [r["kind"] for r in ctx.db.backlog("demo")] == ["followup"]  # verify propone; no lanza tareas
     assert ctx.db.pending("demo") == []

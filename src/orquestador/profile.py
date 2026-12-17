@@ -147,6 +147,7 @@ class Models(_Model):
     e2e: str = "sonnet"
     devops: str = "sonnet"      # solo infraestructura
     reviewer: str = "sonnet"
+    po: str = "sonnet"          # decide si una nota del backlog sigue abierta
     timeout_s: int = 1200
 
     @property
