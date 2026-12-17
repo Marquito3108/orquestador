@@ -29,6 +29,10 @@ py -3.13 -m venv .venv
 El lanzador es `orq.cmd` en la raíz del repo, que usa el Python del `.venv`. `orq.exe` de `.venv\Scripts` puede estar
 bloqueado por la política del equipo. También funciona `python -m orquestador`.
 
+SQLite y LangGraph entran con ese `pip install`. No se piden otra vez en el init. Lucene necesita un JDK 21 (`java` y
+`javac`) ya instalado; si no está, el init avisa y puede seguir sin índice. Graphify no se instala a mano: el init
+pregunta y, si se acepta, lo baja solo (hace falta internet).
+
 Los datos van en `ORQ_HOME`. Por defecto es `%LOCALAPPDATA%\orq` en Windows y `~/.local/share/orq` en Linux/macOS, e
 incluye perfiles, `orq.db`, checkpoints, worktrees, logs de los agentes y ADR por proyecto.
 
@@ -88,7 +92,8 @@ desactiva en el init, con `tui --autostart off`, `--no-tui` o `ORQ_NO_TUI=1`.
    PHP, Ruby, Dart/Flutter, Swift, CMake, Terraform) con sus comandos build, test y lint. Se pueden editar, y en
    proyectos nuevos se pueden agregar componentes a mano. Los componentes con su propio `.git` se marcan como repos.
 4. **Archivos de convenciones** para los agentes (AGENTS.md, CLAUDE.md, README...).
-5. **Corpus Lucene** (opcional): specs y fuente de verdad escrita.
+5. **Corpus Lucene** (opcional): specs y fuente de verdad escrita. Si no hay JDK, el init lo dice y ofrece seguir con el
+   corpus vacío. Si hay documentos y JDK, baja Lucene y construye el índice al terminar.
 6. **Permisos**: perfil estricto, equilibrado o autónomo, más rutas de escritura, protegidas y secretas, comandos
    permitidos, red y modos permitidos.
 7. **Modelos**: motor (`claude`, o `fake` para ensayos sin costo) y preset por rol. Por omisión `opusplan`: Opus

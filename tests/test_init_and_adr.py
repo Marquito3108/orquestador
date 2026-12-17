@@ -20,6 +20,32 @@ def test_init_with_defaults(repo):
     assert not (repo / ".orq").exists()  # el perfil vive en el orquestador, no en el proyecto
 
 
+def test_init_drops_corpus_when_java_is_missing(repo, monkeypatch):
+    monkeypatch.setattr("orquestador.init.lucene_index.java_ready", lambda: (False, "falta javac (JDK 21)"))
+    (repo / "docs").mkdir()
+    (repo / "docs" / "spec.md").write_text("hola\n", encoding="utf-8")
+    profile = run_init(repo, DefaultsAsker({
+        "Motor de agentes": "fake",
+        "Documentos a indexar con Lucene": "docs",
+    }), Console(quiet=True))
+    assert profile.corpus == []
+
+
+def test_init_prepares_lucene_when_the_jdk_is_present(repo, monkeypatch):
+    monkeypatch.setattr("orquestador.init.lucene_index.java_ready", lambda: (True, "JDK listo"))
+    seen = {}
+    monkeypatch.setattr("orquestador.init.lucene_index.prepare", lambda: seen.setdefault("prepare", True))
+    monkeypatch.setattr("orquestador.init.lucene_index.sync", lambda profile: seen.setdefault("docs", ["docs/spec.md"]))
+    (repo / "docs").mkdir()
+    (repo / "docs" / "spec.md").write_text("hola\n", encoding="utf-8")
+    profile = run_init(repo, DefaultsAsker({
+        "Nombre del proyecto": "Con indice",
+        "Motor de agentes": "fake",
+        "Documentos a indexar con Lucene": "docs",
+    }), Console(quiet=True))
+    assert profile.corpus == ["docs"] and seen == {"prepare": True, "docs": ["docs/spec.md"]}
+
+
 def test_init_custom_answers_and_no_overwrite(repo):
     ask = DefaultsAsker({"Nombre del proyecto": "Mi App", "Arquitectura": "microservicios",
                          "Notas de arquitectura": "hexagonal + CQRS", "Perfil de permisos": "estricto"})

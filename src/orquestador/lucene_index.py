@@ -142,6 +142,22 @@ def _ensure(profile: ProjectProfile, docs: list[tuple[str, Path]]) -> Path:
     return idx
 
 
+def java_ready() -> tuple[bool, str]:
+    """Lucene corre en una JVM propia. Hacen falta `java` y `javac` (JDK 21) ya instalados."""
+    missing = [name for name in ("java", "javac") if not shutil.which(name)]
+    if missing:
+        return False, "falta " + " y ".join(missing) + " (JDK 21)"
+    return True, "JDK listo"
+
+
+def prepare() -> None:
+    """Baja los jars y compila el índice. El init lo llama cuando el proyecto declara corpus."""
+    ok, why = java_ready()
+    if not ok:
+        raise OrqError(f"{why}. Sin JDK el índice Lucene no arranca")
+    _classpath()
+
+
 def _lib() -> Path:
     lib = paths.REPO_ROOT / "tools" / "lucene" / "lib"
     lib.mkdir(parents=True, exist_ok=True)
