@@ -254,6 +254,25 @@ def review_batches(diffs: dict[str, str], budget: int = REVIEW_BATCH_CHARS) -> t
     return batches, clipped
 
 
+def remove_planned(wd: Workdir, rels: list[str]) -> list[str]:
+    """Quita archivos que el plan marcó en `remove`. Git lo confirma después el orquestador, no un agente."""
+    root = wd.path.resolve()
+    removed = []
+    for raw in rels:
+        rel = raw.replace("\\", "/").strip().lstrip("./")
+        if not rel or rel.startswith("/") or ":" in rel or ".." in rel.split("/"):
+            continue
+        target = (root / rel).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError:
+            continue
+        if target.is_file():
+            target.unlink()
+            removed.append(rel)
+    return removed
+
+
 def commit(wd: Workdir, message: str, files: list[str]) -> list[dict]:
     """Commitea exactamente los archivos revisados (no lo que hayan dejado pruebas o builds)."""
     by_repo: dict[str, list[str]] = {}

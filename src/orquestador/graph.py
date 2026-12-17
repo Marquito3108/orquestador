@@ -10,7 +10,8 @@
 
 Antes de dejar una nota abierta, el PO consulta la solicitud y el índice de la fuente de verdad. Si ya la responden,
 o no tienen respaldo en lo declarado, la nota se cierra. Un crítico, un aplazamiento o un fallo queda abierto. El PO
-no decide si la tarea sigue.
+no decide si la tarea sigue. Un seguimiento de `full` solo se vuelve tarea si trae archivos, no está ya hecho
+ni duplicado, y el PO lo deja vigente. Al terminar, la derivada avisa su estado (`orq signals`).
 
 En el GATE-PLAN la persona (o el chat, con su ok) puede además pedir otro plan con observaciones (`revise`) o
 reemplazarlo por uno editado (`edit`): ambos vuelven a `plan -> triage -> gate_plan` con un hash nuevo, hasta
@@ -39,7 +40,7 @@ from langgraph.types import Command, interrupt
 from . import code_graph, lucene_index, paths, po, prompts
 from . import workspace as ws
 from .adr import AdrStore
-from .db import Db
+from .db import TERMINAL, Db
 from .errors import OrqError
 from .jira import JiraClient
 from .owners import WRITERS, needs_ux, owner_of, split
@@ -48,6 +49,10 @@ from .profile import Jira, ProjectProfile, slugify
 from .runner import AgentCall, Runner
 
 CHECK_KINDS = ("build", "test", "lint")
+_DELETE_WORDS = {"borrar", "borra", "eliminar", "elimina", "quitar", "quita"}
+_CONDITIONAL = ("cuando exista", "cuando haya", "cuando se tenga", "cuando esté", "cuando este",
+                "una vez que exista", "aún no existe", "aun no existe", "todavía no existe", "todavia no existe")
+_OPEN_STATUSES = ("pending", "running", "waiting_gate", "deferred", "done")
 
 
 class TaskState(TypedDict, total=False):
@@ -193,8 +198,9 @@ def build(ctx: Ctx, checkpointer) -> Any:
             return {**reset, "plan": out, "plan_hash": digest(out), "plan_by": by}
         fb = state.get("plan_feedback", "")
         dossier = state.get("dossier") or None
-        prompt = (prompts.planner_revision_prompt(state["requirement"], state["mode"], state["plan"], fb, dossier) if fb
-                  else prompts.planner_prompt(state["requirement"], state["mode"], dossier))
+        abierto = _open_work(db, p.slug, state["task_id"])
+        prompt = (prompts.planner_revision_prompt(state["requirement"], state["mode"], state["plan"], fb, dossier, abierto) if fb
+                  else prompts.planner_prompt(state["requirement"], state["mode"], dossier, abierto))
         out, cost = call(state, "planner", prompt, prompts.PLAN_SCHEMA)
         return {**reset, "plan": out, "plan_hash": digest(out), "plan_by": "planner", "cost_usd": cost}
 
@@ -284,6 +290,9 @@ def build(ctx: Ctx, checkpointer) -> Any:
             for f in ws.changed_files(wd, baseline, p.workspace.ignore):
                 if f not in before and owner_of(f) != role:
                     violations.append(f"{f}: lo cambió {role} y esa ruta es de {owner_of(f)}")
+        removed = ws.remove_planned(wd, state.get("plan", {}).get("remove") or [])
+        if removed:
+            _progress(state["task_id"], "quitó " + ", ".join(removed))
         changed = ws.changed_files(wd, baseline, p.workspace.ignore)
         return {"baseline": baseline, "changed": changed,
                 "violations": violations + check_changes(p.permissions, changed), "cost_usd": cost}
@@ -424,24 +433,55 @@ def build(ctx: Ctx, checkpointer) -> Any:
 
     def _followups(state: TaskState, followups: list[dict]) -> list[str]:
         spawned: list[str] = []
+        changed = [_rel(f) for f in state.get("changed") or []]
+        abierto = _open_work(db, p.slug, state["task_id"])
+        siblings = [r for r in db.tasks(p.slug) if r["id"] != state["task_id"] and r["status"] != "aborted"]
         for i, f in enumerate(followups):
             title, req = f.get("title", "").strip(), f.get("requirement", "").strip()
+            files = [_rel(x) for x in f.get("files") or [] if isinstance(x, str) and x.strip()]
             if not title:
                 continue
             auto = state["mode"] == "full" and not f.get("needs_decision") and "full" in p.permissions.modes \
                 and len(spawned) < p.gates.max_auto_tasks
-            if auto:
-                child = f"T-{datetime.now():%Y%m%d-%H%M%S}-{i}-{slugify(title)[:20]}"
-                db.create_task(child, p.slug, title,
-                               derived_requirement(state["task_id"], state["title"], state.get("requirement", ""),
-                                                   req or title),
-                               "full", parent=state["task_id"])
-                spawned.append(child)
-                _progress(state["task_id"], f"DERIVADA {child} creada: {title}. Padre {state['task_id']}.")
-            else:
+            if not auto:
                 po.admit(ctx, state["task_id"], "followup", title, req)
                 _progress(state["task_id"], f"backlog: {title}")
+                continue
+            why = _followup_block(title, req, files, changed, siblings)
+            if why == "nota":
+                po.admit(ctx, state["task_id"], "followup", title, req or title)
+                _progress(state["task_id"], f"backlog: {title}")
+                continue
+            if why:
+                _discard_followup(state["task_id"], title, why)
+                continue
+            try:
+                verdict = po.review(ctx, state["task_id"], "followup", title, "", req,
+                                    derived={"files": files, "changed": changed, "open_work": abierto})
+            except OrqError as e:
+                db.event(state["task_id"], "po", f"no disponible, el seguimiento se crea igual: {e}")
+                verdict = None
+            if verdict is not None and verdict.cost_usd:
+                row = db.task(state["task_id"], required=False)
+                if row is not None:
+                    db.set_cost(state["task_id"], float(row["cost_usd"] or 0) + verdict.cost_usd)
+            if verdict is not None and not verdict.open:
+                _discard_followup(state["task_id"], title, f"PO ({verdict.verdict}): {verdict.reason or 'no sigue'}")
+                continue
+            child = f"T-{datetime.now():%Y%m%d-%H%M%S}-{i}-{slugify(title)[:20]}"
+            db.create_task(child, p.slug, title,
+                           derived_requirement(state["task_id"], state["title"], state.get("requirement", ""),
+                                               req or title),
+                           "full", parent=state["task_id"])
+            spawned.append(child)
+            siblings.append({"id": child, "title": title, "status": "pending", "plan": None})
+            _progress(state["task_id"], f"DERIVADA {child} creada: {title}. Padre {state['task_id']}.")
         return spawned
+
+    def _discard_followup(task_id: str, title: str, why: str) -> None:
+        text = f"DERIVADA descartada ({why}): {title}. Padre {task_id}."
+        db.event(task_id, "signal", text)
+        _progress(task_id, text)
 
     # ---------------------------------------------------------------- rutas
     def after_triage(state: TaskState) -> str:
@@ -520,6 +560,7 @@ def _sync(ctx: Ctx, graph, task_id: str) -> dict:
     if pending:
         gate = pending[0]
         ctx.db.set_status(task_id, "waiting_gate", f"GATE-{gate['gate']} pendiente (hash {gate['hash'][:8]})", gate)
+        _announce_child(ctx, task_id, "waiting_gate")
         return {"status": "waiting_gate", "gate": gate, "values": values}
     status = values.get("status", "running")
     if not snap.next and status == "running":
@@ -527,6 +568,7 @@ def _sync(ctx: Ctx, graph, task_id: str) -> dict:
     if values.get("cost_usd") is not None:
         ctx.db.set_cost(task_id, values["cost_usd"])
     ctx.db.set_status(task_id, status, values.get("detail", ""))
+    _announce_child(ctx, task_id, status)
     return {"status": status, "gate": None, "values": values}
 
 
@@ -669,6 +711,53 @@ def resume(ctx: Ctx, task_id: str, decision: dict) -> dict:
                                                  ensure_ascii=False)
                  + (f" · observaciones: {decision['feedback']}" if decision.get("feedback") else ""))
     return _invoke(ctx, task_id, Command(resume=decision))
+
+
+def _rel(path: str) -> str:
+    return path.replace("\\", "/").strip().lstrip("./")
+
+
+def _open_work(db: Db, slug: str, task_id: str) -> str:
+    rows = [r for r in db.tasks(slug) if r["id"] != task_id and r["status"] in _OPEN_STATUSES]
+    return "\n".join(f"- [{r['status']}] {r['title']}" for r in rows[-40:])
+
+
+def _stored_files(row) -> set[str]:
+    if not row["plan"]:
+        return set()
+    try:
+        data = json.loads(row["plan"])
+    except json.JSONDecodeError:
+        return set()
+    return {_rel(f) for f in data.get("files", []) if isinstance(f, str) and f.strip()}
+
+
+def _followup_block(title: str, requirement: str, files: list[str], changed: list[str], siblings) -> str | None:
+    """None si puede nacer como tarea. 'nota' si va al backlog. Cualquier otro texto la descarta."""
+    head = title.casefold().split(None, 1)[:1]
+    if head and head[0] in _DELETE_WORDS:
+        return "es un borrado: lo hace la tarea que tiene el archivo"
+    text = f"{title}\n{requirement}".casefold()
+    if not files or any(mark in text for mark in _CONDITIONAL):
+        return "nota"
+    if set(files) <= set(changed):
+        return "ya quedó en el diff de esta tarea"
+    folded = " ".join(title.casefold().split())
+    for other in siblings:
+        if " ".join(other["title"].casefold().split()) == folded:
+            return f"ya existe como {other['id']} ({other['status']})"
+        other_files = _stored_files(other)
+        if other_files and set(files) <= other_files:
+            return f"sus archivos ya están en {other['id']} ({other['status']})"
+    return None
+
+
+def _announce_child(ctx: Ctx, task_id: str, status: str) -> None:
+    if status not in (*TERMINAL, "waiting_gate") or not ctx.progress:
+        return
+    row = ctx.db.task(task_id, required=False)
+    if row and row["parent"]:
+        ctx.progress(task_id, f"DERIVADA {task_id} {status}: {row['title']}. Padre {row['parent']}.")
 
 
 def derived_requirement(parent_id: str, parent_title: str, parent_requirement: str, followup: str) -> str:

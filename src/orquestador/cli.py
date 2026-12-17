@@ -71,7 +71,7 @@ def parser() -> argparse.ArgumentParser:
     tc.add_argument("task_id")
     tc.add_argument("--reason", required=True)
 
-    sg = sub.add_parser("signals", help="señales de tareas derivadas; sale enseguida, no espera al run")
+    sg = sub.add_parser("signals", help="señales de derivadas: creada, en curso y estado final (done, failed, deferred…)")
     sg.add_argument("--project")
     sg.add_argument("--limit", type=int, default=20)
     r = sub.add_parser("run", help="ejecuta una tarea, reintenta una failed y reabre una deferred en su worktree")

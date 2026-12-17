@@ -198,10 +198,13 @@ class Db:
             self.conn.execute("UPDATE tasks SET cost_usd = ? WHERE id = ?", (float(cost_usd), task_id))
 
     def set_status(self, task_id: str, status: str, detail: str = "", gate: dict | None = None) -> None:
+        row = self.task(task_id, required=False)
         with self.conn:
             self.conn.execute("UPDATE tasks SET status = ?, detail = ?, pending_gate = ?, updated_at = ? WHERE id = ?",
                               (status, detail, json.dumps(gate, ensure_ascii=False) if gate else None, now(), task_id))
         self.event(task_id, status, detail)
+        if row and row["parent"] and status in (*TERMINAL, "waiting_gate"):
+            self.event(task_id, "signal", f"DERIVADA {task_id} {status}: {row['title']}. Padre {row['parent']}.")
 
     def event(self, task_id: str, kind: str, detail: str = "") -> None:
         with self.conn:

@@ -36,15 +36,24 @@ def may_drop(kind: str, title: str) -> bool:
     return kind == "decision" and (title.startswith("UX pide cambios") or title.startswith("Revisar ADR"))
 
 
-def review(ctx: Any, task_id: str | None, kind: str, title: str, detail: str, requirement: str) -> Verdict:
+def review(ctx: Any, task_id: str | None, kind: str, title: str, detail: str, requirement: str,
+           derived: dict | None = None) -> Verdict:
     profile = ctx.profile
-    query = " ".join(part.strip() for part in (title, detail, requirement) if part and part.strip())
+    files = list((derived or {}).get("files") or [])
+    query = " ".join(part.strip() for part in (title, detail, requirement, " ".join(files)) if part and str(part).strip())
     source = lucene_index.excerpts(profile, query) if query else ""
-    prompt = prompts.po_prompt(requirement, kind, title, detail, source)
+    system = prompts.system_prompt("po", profile)
+    if derived is not None:
+        prompt = prompts.derived_prompt(title, requirement, files, list(derived.get("changed") or []),
+                                        str(derived.get("open_work") or ""), source)
+        system += ("\n\nEste candidato es un seguimiento para una tarea nueva. No lo cierres solo porque "
+                   "el requerimiento original no lo nombra.")
+    else:
+        prompt = prompts.po_prompt(requirement, kind, title, detail, source)
     if task_id and ctx.progress:
         ctx.progress(task_id, f"po empieza (tope {profile.models.timeout_s}s)")
     res = ctx.runner.run(AgentCall(
-        role="po", prompt=prompt, system=prompts.system_prompt("po", profile),
+        role="po", prompt=prompt, system=system,
         cwd=profile.root_path, grant=grant_for("po", profile), model=profile.models.po,
         schema=prompts.PO_SCHEMA, timeout_s=profile.models.timeout_s, task_id=task_id or ""))
     out = res.output if isinstance(res.output, dict) else {}
