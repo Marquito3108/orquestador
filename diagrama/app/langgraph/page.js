@@ -25,7 +25,7 @@ const nodes = {
   review: { x: 28, y: 722, kind: "cond", title: "review", writes: ["review", "diff_hash", "feedback", "cost_usd"], text: "Revisa el diff por partes. ok exige todas las partes y ningún hallazgo grave." },
   retry_review: { x: 400, y: 722, kind: "cond", title: "retry_review", writes: ["retries", "detail"], text: "Suma el mismo contador retries cuando la revisión no aprueba." },
   gate_close: { x: 28, y: 798, kind: "gate", title: "gate_close", writes: ["status", "detail"], text: "Full aprueba solo. Supervised hace interrupt() sobre diff_hash." },
-  defer: { x: 220, y: 798, kind: "end", title: "defer", writes: ["status", "detail"], text: "Full, reintentos agotados. status deferred y el motivo va al backlog." },
+  defer: { x: 220, y: 798, kind: "end", title: "defer", writes: ["status", "detail"], text: "Full, reintentos agotados. status deferred y el motivo va al backlog. orq run la reabre en el mismo worktree." },
   END: { x: 28, y: 874, kind: "end", title: "END", writes: ["status"], text: "El hilo termina. El último status queda en checkpoints.sqlite y en orq.db." },
 }
 
@@ -103,7 +103,7 @@ const statuses = [
   ["running", "cyan", "El grafo está avanzando."],
   ["waiting_gate", "amber", "Un interrupt() detuvo el proceso."],
   ["done", "green", "finalize cerró la tarea. No afirma que el push haya salido."],
-  ["deferred", "magenta", "defer la mandó al backlog."],
+  ["deferred", "magenta", "defer la mandó al backlog. orq run la reabre."],
   ["failed", "red", "No es una arista. Un nodo lanzó error, o el hilo terminó todavía en running."],
   ["rejected", "red", "Un gate rechazó el plan o el cierre."],
   ["aborted", "red", "human rechazó, o task cancel la sacó."],

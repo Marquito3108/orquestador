@@ -17,7 +17,7 @@ un validador de UX lo juzga. Tras aprobarlo, escriben por separado el implementa
 e2e y devops (infraestructura): cada uno solo en los archivos de su zona, y el orquestador corre build, test y lint. El
 revisor juzga el diff. Antes de dejar una nota abierta en el backlog, el PO consulta la solicitud y el índice de
 specs: si la fuente ya la responde o no la respalda, la cierra. No decide si la tarea sigue. En `verify` el flujo termina en el plan; en `supervised` una persona aprueba cada gate; en `full`
-el orquestador sigue y solo se detiene en lo crítico. Si un agente se pasa de tiempo, la tarea queda en `failed` y el mismo `orq run` reintenta ese paso sobre la rama que ya tenía.
+el orquestador sigue y solo se detiene en lo crítico. Si un agente se pasa de tiempo, la tarea queda en `failed` y el mismo `orq run` reintenta ese paso sobre la rama que ya tenía. Si se agotan los reintentos, queda en `deferred` con el trabajo sin commitear; el mismo `orq run` la reabre en ese worktree y vuelve a implementar.
 
 ## Instalación
 

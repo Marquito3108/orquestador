@@ -29,3 +29,4 @@ Quién aprueba lo decide el modo de la tarea, no el perfil:
 - El backlog es la bandeja de decisiones de la persona: `orq backlog list|resolve|promote`.
 - `full` sin red de seguridad humana depende de los permisos (ADR 0003) y de los comandos del perfil. Un proyecto sin
   tests configurados cierra en `full` solo con la revisión del agente.
+- Una tarea `deferred` se reabre con el mismo `orq run`, sobre el worktree que ya tiene (ADR 0020).

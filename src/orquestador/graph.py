@@ -4,7 +4,8 @@
   supervised : prepare -> plan -> triage -> gate_plan(persona) -> implement -> checks -> review -> gate_close(persona)
                -> finalize. Reintentos agotados o violación de permisos -> human (persona).
   full       : igual que supervised, pero los gates se aprueban solos. Preguntas, ADR y trabajo fuera de alcance van al
-               backlog sin detenerse; reintentos agotados -> defer (backlog, la tarea queda `deferred`). Solo se detiene
+               backlog sin detenerse; reintentos agotados -> defer (backlog, la tarea queda `deferred`).
+               `orq run` la reabre en el mismo worktree. Solo se detiene
                en casos CRÍTICOS (plan de riesgo alto, rutas protegidas/secretas, violación de permisos).
 
 Antes de dejar una nota abierta, el PO consulta la solicitud y el índice de la fuente de verdad. Si ya la responden,
@@ -544,6 +545,8 @@ def start(ctx: Ctx, task_id: str) -> dict:
     row = ctx.db.task(task_id)
     if row["status"] == "failed":
         return _retry_failed(ctx, task_id, row["detail"])
+    if row["status"] == "deferred":
+        return _resume_deferred(ctx, task_id)
     if row["status"] != "pending":
         raise OrqError(f"la tarea {task_id} está en {row['status']}: usa `orq gate` para reanudarla")
     if row["mode"] not in ctx.profile.permissions.modes:
@@ -569,6 +572,8 @@ def continue_full(ctx: Ctx, task_id: str, decision: dict) -> dict:
     row = ctx.db.task(task_id)
     if row["mode"] != "full":
         raise OrqError(f"`gate continue` solo existe en modo full (la tarea {task_id} es {row['mode']})")
+    if row["status"] == "deferred":
+        raise OrqError(f"la tarea {task_id} está deferred, no en un gate: `orq run {task_id}` la reabre en su worktree")
     if row["status"] != "waiting_gate":
         raise OrqError(f"la tarea {task_id} no espera ningún gate (estado {row['status']})")
     reason = str(decision.get("reason") or "").strip()
@@ -582,6 +587,40 @@ def continue_full(ctx: Ctx, task_id: str, decision: dict) -> dict:
     po.admit(ctx, task_id, "decision", reason, json.dumps(evidence, ensure_ascii=False))
     return resume(ctx, task_id, {"decision": "approve", "hash": decision["hash"], "by": decision.get("by") or "chat",
                                  "feedback": reason})
+
+
+def _resume_deferred(ctx: Ctx, task_id: str) -> dict:
+    """defer ya llegó a END. orq run vuelve a implementar en el mismo worktree, con los reintentos en cero.
+
+    No crea otra tarea ni otro worktree: el diff sin commitear sigue ahí. Si la carpeta ya no existe, se dice y no se toca el checkpoint."""
+    with _Checkpointer() as cp:
+        graph = build(ctx, cp)
+        config = {"configurable": {"thread_id": task_id}}
+        snap = graph.get_state(config)
+        values = snap.values or {}
+        workdir = values.get("workdir")
+        if not workdir or not Path(workdir).is_dir():
+            where = f" ({workdir})" if workdir else ""
+            raise OrqError(f"la tarea {task_id} quedó deferred y su worktree ya no está{where}")
+        prev = (values.get("feedback") or "").strip()
+        note = ("La tarea se reabrió después de quedar deferred. El trabajo del worktree se conserva. "
+                "Corrige lo que falta.")
+        graph.update_state(config, {
+            "status": "running",
+            "retries": 0,
+            "feedback": "\n\n".join(p for p in (prev, note) if p),
+        }, as_node="isolate")
+        po.admit(ctx, task_id, "decision", f"Reapertura de {task_id}",
+                 "Se reabre la tarea deferred sobre el worktree que ya tenía.")
+        ctx.db.set_status(task_id, "running", "reapertura de deferred")
+        if ctx.progress:
+            ctx.progress(task_id, "reabre la tarea deferred en el worktree que ya tenía")
+        try:
+            graph.invoke(None, config)
+        except OrqError as e:
+            ctx.db.set_status(task_id, "failed", str(e))
+            raise
+        return _sync(ctx, graph, task_id)
 
 
 def _retry_failed(ctx: Ctx, task_id: str, detail: str) -> dict:
@@ -609,6 +648,8 @@ def resume(ctx: Ctx, task_id: str, decision: dict) -> dict:
     """Reanuda un gate. Una decisión mal formada o sobre un hash viejo se rechaza ANTES de tocar la tarea: el gate sigue
     pendiente y se puede volver a decidir."""
     row = ctx.db.task(task_id)
+    if row["status"] == "deferred":
+        raise OrqError(f"la tarea {task_id} está deferred, no en un gate: `orq run {task_id}` la reabre en su worktree")
     if row["status"] != "waiting_gate":
         raise OrqError(f"la tarea {task_id} no espera ningún gate (estado {row['status']})")
     gate = json.loads(row["pending_gate"] or "{}")

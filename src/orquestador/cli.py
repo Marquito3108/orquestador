@@ -74,7 +74,7 @@ def parser() -> argparse.ArgumentParser:
     sg = sub.add_parser("signals", help="señales de tareas derivadas; sale enseguida, no espera al run")
     sg.add_argument("--project")
     sg.add_argument("--limit", type=int, default=20)
-    r = sub.add_parser("run", help="ejecuta una tarea hasta terminar o hasta un gate")
+    r = sub.add_parser("run", help="ejecuta una tarea, reintenta una failed y reabre una deferred en su worktree")
     r.add_argument("task_id")
 
     au = sub.add_parser("auto", help="modo full: ejecuta las tareas full pendientes (y las que el orquestador se lance)")
@@ -411,7 +411,8 @@ def _gate(args, db: Db) -> int:
     row = db.task(args.task_id)
     if args.gcmd == "show":
         if row["status"] != "waiting_gate":
-            console.print(f"{args.task_id} no espera ningún gate (estado {row['status']})")
+            extra = f" `orq run {args.task_id}` la reabre en su worktree." if row["status"] == "deferred" else ""
+            console.print(f"{args.task_id} no espera ningún gate (estado {row['status']}).{extra}")
             return 0
         gate = json.loads(row["pending_gate"])
         if args.json:

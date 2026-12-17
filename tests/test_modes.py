@@ -3,6 +3,7 @@ import subprocess
 import pytest
 from conftest import plan, writer
 
+from orquestador import paths
 from orquestador.adr import AdrStore
 from orquestador.errors import OrqError
 from orquestador.graph import autopilot, continue_full, resume, start
@@ -105,6 +106,41 @@ def test_full_defers_instead_of_stopping(ctx_factory):
     res = start(ctx, "F3")
     assert res["status"] == "deferred" and res["gate"] is None
     assert [r["kind"] for r in ctx.db.backlog("demo")] == ["deferred"]
+
+
+def test_deferred_run_reopens_the_same_worktree(ctx_factory, repo):
+    reviews = {"n": 0}
+
+    def review(call):
+        reviews["n"] += 1
+        if reviews["n"] <= 2:
+            return {"approved": False, "summary": "no", "findings": []}
+        return {"approved": True, "summary": "ok", "findings": []}
+
+    ctx = ctx_factory({"planner": plan(), "implementer": writer(), "reviewer": review})
+    ctx.db.create_task("F4", "demo", "t", "req", "full")
+    res = start(ctx, "F4")
+    assert res["status"] == "deferred"
+    assert "nuevo.py" not in branch_files(repo, "F4")
+    with pytest.raises(OrqError, match="orq run F4"):
+        resume(ctx, "F4", {"decision": "approve", "hash": "abcd1234"})
+    res = start(ctx, "F4")
+    assert res["status"] == "done" and reviews["n"] == 3
+    assert "nuevo.py" in branch_files(repo, "F4")
+    titles = [r["title"] for r in ctx.db.backlog("demo")]
+    assert any(t.startswith("Reapertura de F4") for t in titles)
+
+
+def test_deferred_without_worktree_is_not_reopened(ctx_factory, repo):
+    ctx = ctx_factory({"planner": plan(), "implementer": writer(),
+                       "reviewer": {"approved": False, "summary": "no", "findings": []}})
+    ctx.db.create_task("F6", "demo", "t", "req", "full")
+    assert start(ctx, "F6")["status"] == "deferred"
+    subprocess.run(["git", "worktree", "remove", "--force", str(paths.worktrees_dir("demo") / "F6")],
+                   cwd=repo, check=True)
+    with pytest.raises(OrqError, match="worktree ya no está"):
+        start(ctx, "F6")
+    assert ctx.db.task("F6")["status"] == "deferred"
 
 
 def test_full_chat_continues_and_the_reason_goes_to_the_backlog(ctx_factory, repo):
