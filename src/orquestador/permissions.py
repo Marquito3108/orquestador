@@ -159,8 +159,13 @@ class ToolGrant:
 
 
 def _scoped(tool: str, pattern: str) -> str:
-    p = pattern.replace("\\", "/")
-    return f"{tool}({p if p.startswith(('./', '/', '~')) else './' + p})"
+    """Regla de Claude. `**` es el tool a secas: `Edit(./.**)` no coincide con ninguna ruta y dontAsk lo niega."""
+    p = pattern.replace("\\", "/").strip()
+    if p in {"**", "**/*", "*", ".", "./", "./**", "./*"}:
+        return tool
+    if p.startswith(("./", "/", "~")):
+        return f"{tool}({p})"
+    return f"{tool}(./{p})"
 
 
 def grant_for(role: str, profile: ProjectProfile) -> ToolGrant:
@@ -175,12 +180,18 @@ def grant_for(role: str, profile: ProjectProfile) -> ToolGrant:
         g.tools += ["WebFetch", "WebSearch"]
         g.allowed += ["WebFetch", "WebSearch"]
     if role in ("implementer", "tester", "e2e", "devops"):
-        g.tools += ["Edit", "Write"]
+        # Edit y Bash van por nombre: una regla con ruta rota (o un Bash que no es el comando
+        # exacto del perfil) se niega entero bajo dontAsk y el agente no puede corregir.
+        g.tools += ["Edit", "Write", "Bash"]
+        g.allowed += ["Edit", "Write", "Bash"]
         g.allowed += [_scoped(t, p) for p in perms.write_paths for t in ("Edit", "Write")]
         g.disallowed += [_scoped(t, p) for p in perms.protected_paths + perms.secret_paths for t in ("Edit", "Write")]
         cmds = agent_commands(profile)
         if cmds:
-            g.tools.append("Bash")
             g.allowed += [f"Bash({c}:*)" if perms.command_prefixes else f"Bash({c})" for c in cmds]
-        g.disallowed += [f"Bash({d}:*)" for d in DENIED_COMMANDS]
+        for denied in DENIED_COMMANDS:
+            g.disallowed += [f"Bash({denied})", f"Bash({denied} *)", f"Bash({denied}:*)"]
+    g.tools = list(dict.fromkeys(g.tools))
+    g.allowed = list(dict.fromkeys(x for x in g.allowed if x))
+    g.disallowed = list(dict.fromkeys(x for x in g.disallowed if x))
     return g

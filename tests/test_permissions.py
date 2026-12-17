@@ -35,8 +35,12 @@ def test_grants_per_role():
     planner = grant_for("planner", p)
     assert "Edit" not in planner.tools and "Bash" not in planner.tools and "Read(./.env)" in planner.disallowed
     impl = grant_for("implementer", p)
+    tester = grant_for("tester", p)
     assert {"Edit", "Write", "Bash"} <= set(impl.tools)
-    assert "Bash(make)" in impl.allowed and "Bash(git:*)" in impl.disallowed
+    assert "Edit" in impl.allowed and "Bash" in impl.allowed
+    assert "Edit" in tester.allowed and "Bash" in tester.allowed
+    assert "Edit(./.**)" not in impl.allowed
+    assert "Bash(make)" in impl.allowed and "Bash(git:*)" in impl.disallowed and "Bash(git *)" in impl.disallowed
 
 
 def test_grant_scopes_npm_to_each_component_instead_of_the_bare_command():
@@ -61,8 +65,9 @@ def test_writers_must_run_commands_literally_and_not_invent_variants():
     p = ProjectProfile(name="app", slug="app", root=str(Path.cwd()), architecture="fullstack",
                        permissions=Permissions(allowed_commands=["npm test"]))
     for role in ("implementer", "tester", "e2e", "devops"):
-        assert "no pruebes variantes" in system_prompt(role, p)
-    assert "no pruebes variantes" not in system_prompt("planner", p)
+        text = system_prompt(role, p)
+        assert "Edit, Write y Bash" in text and "No ejecutes git" in text
+    assert "Edit, Write y Bash" not in system_prompt("planner", p)
     assert "no pruebes variantes" not in system_prompt("reviewer", p)
     loose = p.model_copy(update={"permissions": Permissions(allowed_commands=["npm test"], command_prefixes=True)})
     assert "no pruebes variantes" not in system_prompt("e2e", loose)

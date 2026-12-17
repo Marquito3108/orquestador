@@ -64,8 +64,9 @@ REVIEW_SCHEMA = {
 
 WRITER_ROLES = ("implementer", "tester", "e2e", "devops")
 EXACT_COMMANDS = (
-    "Ejecuta solo los comandos permitidos, tal cual están escritos. Si uno se niega, no pruebes variantes "
-    "(cd, &&, npx, rutas o un archivo extra): repórtalo en el resumen."
+    "Tienes Edit, Write y Bash. Úsalos para leer, corregir y correr los comandos del perfil, "
+    "cambiando de carpeta si el archivo no está en la raíz. No ejecutes git ni borres el árbol. "
+    "No cambies de gestor de paquetes."
 )
 
 ROLE_INTRO = {
@@ -142,7 +143,7 @@ def _conventions(profile: ProjectProfile) -> str:
 
 
 def system_prompt(role: str, profile: ProjectProfile) -> str:
-    rule = f"\n\n{EXACT_COMMANDS}" if role in WRITER_ROLES and not profile.permissions.command_prefixes else ""
+    rule = f"\n\n{EXACT_COMMANDS}" if role in WRITER_ROLES else ""
     return ROLE_INTRO[role] + rule + "\n\n" + project_context(profile) + "\n\nResponde SOLO con el JSON del esquema."
 
 
