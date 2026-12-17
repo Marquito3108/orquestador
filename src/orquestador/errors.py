@@ -8,3 +8,7 @@ class ConfigError(OrqError):
 
 class PermissionDenied(OrqError):
     pass
+
+
+class AgentTimeout(OrqError):
+    """Un agente superó su tope de tiempo. El grafo puede pedirle que continúe sobre lo que ya escribió (ADR 0024)."""

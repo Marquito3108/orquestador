@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable, Protocol
 
 from . import paths
-from .errors import ConfigError, OrqError
+from .errors import AgentTimeout, ConfigError, OrqError
 from .permissions import ToolGrant
 from .profile import ProjectProfile
 
@@ -71,7 +71,7 @@ class ClaudeRunner:
             proc = subprocess.run(self.argv(call, system_file), input=call.prompt, cwd=call.cwd.resolve(), capture_output=True,
                                   text=True, encoding="utf-8", errors="replace", timeout=call.timeout_s)
         except subprocess.TimeoutExpired as e:
-            raise OrqError(f"{call.role}: el agente superó {call.timeout_s}s") from e
+            raise AgentTimeout(f"{call.role}: el agente superó {call.timeout_s}s") from e
         finally:
             system_file.unlink(missing_ok=True)
         log = paths.logs_dir() / f"{call.task_id or 'sin-tarea'}-{call.role}.log"

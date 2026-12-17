@@ -21,9 +21,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
+import time
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, TypedDict
 
@@ -31,18 +32,17 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from . import code_graph, lucene_index, paths, prompts
+from . import code_graph, lessons, lucene_index, paths, prompts
+from . import trace as tr
 from . import workspace as ws
 from .adr import AdrStore
 from .db import Db
-from .errors import OrqError
+from .errors import AgentTimeout, OrqError
 from .jira import JiraClient
 from .owners import WRITERS, needs_ux, owner_of, split
 from .permissions import check_changes, grant_for, matches
-from .profile import Jira, ProjectProfile, slugify
+from .profile import CHECK_KINDS, Jira, ProjectProfile
 from .runner import AgentCall, Runner
-
-CHECK_KINDS = ("build", "test", "lint")
 
 
 class TaskState(TypedDict, total=False):
@@ -66,6 +66,11 @@ class TaskState(TypedDict, total=False):
     plan_rounds: int           # vueltas de revisión/edición del plan
     plan_action: str           # approve · reject · revise · edit (salida del gate del plan)
     critical: list[str]
+    trace_gaps: list[str]      # ids del requerimiento que el plan no cubre bien (ADR 0019)
+    evidence: str | None       # reporte de evidencia [V]/[S] al cerrar
+    handoff: list[dict]        # relevo de la última vuelta: qué hizo, verificó y no pudo cada escritor (ADR 0021)
+    feedback_hash: str         # huella del último fallo: si se repite igual, se deja de reintentar
+    retry_roles: list[str] | None  # zonas que la siguiente vuelta debe reescribir; None = todas (ADR 0024)
     changed: list[str]
     violations: list[str]
     checks: list[dict]
@@ -130,6 +135,56 @@ def _wd(state: TaskState) -> ws.Workdir:
     return ws.Workdir.from_state(state)
 
 
+CONTINUE_WRITER = ("\n\n## Tu vuelta anterior se cortó por tiempo\nLo que alcanzaste a escribir sigue en los archivos. "
+                   "Revísalo y continúa desde ahí; no empieces de cero. Termina primero lo que el plan exige y verifica "
+                   "al final.")
+CONTINUE_READER = ("\n\n## Tu vuelta anterior se cortó por tiempo\nSé más directo: ve a lo esencial y responde con el "
+                   "JSON del esquema sin recorrer de más.")
+
+
+def roles_for_failure(failed: list[dict], changed: list[str], plan: dict) -> list[str] | None:
+    """Zonas que deben reescribir tras comandos fallidos. None = todas (no se sabe a quién atribuirlo).
+
+    Un fallo del check de citas es de pruebas. En los demás, si la salida nombra archivos cambiados, se rehacen sus
+    zonas más el implementador (una prueba que falla puede ser culpa del código, no de la prueba)."""
+    roles: set[str] = set()
+    for c in failed:
+        if c.get("kind") == "trace":
+            how = {t.get("how") for t in plan.get("traces", [])}
+            roles |= {"tester"} if "test" in how else set()
+            roles |= {"e2e"} if "e2e" in how else set()
+            continue
+        tail = c.get("tail", "")
+        hit = {owner_of(f) for f in changed if f in tail or f.replace("/", "\\") in tail}
+        if not hit:
+            return None
+        roles |= hit | {"implementer"}
+    return sorted(roles) or None
+
+
+def roles_for_findings(findings: list[dict], plan: dict) -> list[str] | None:
+    """Zonas que deben reescribir tras una revisión no aprobada. None = todas."""
+    hows = {str(t.get("id", "")).upper(): t.get("how") for t in plan.get("traces", [])}
+    roles: set[str] = set()
+    for f in findings:
+        where = str(f.get("file", "")).strip()
+        if not where:
+            return None
+        if where.upper() in hows:  # hallazgo sobre un id de spec, no sobre un archivo
+            how = hows[where.upper()]
+            roles |= {"implementer"} | ({how} if how in ("e2e",) else {"tester"} if how == "test" else set())
+        else:
+            roles.add(owner_of(where))
+    return sorted(roles) or None
+
+
+def failure_print(feedback: str) -> str:
+    """Huella de un fallo sin lo que cambia entre corridas (números, tiempos, rutas temporales, hashes)."""
+    text = re.sub(r"[0-9a-f]{7,}", "#", feedback.lower())
+    text = re.sub(r"\d+(\.\d+)?", "#", text)
+    return hashlib.sha256(" ".join(text.split()).encode()).hexdigest()
+
+
 def build(ctx: Ctx, checkpointer) -> Any:
     p = ctx.profile
     db = ctx.db
@@ -140,14 +195,32 @@ def build(ctx: Ctx, checkpointer) -> Any:
             ctx.progress(task_id, message)
 
     def call(state: TaskState, role: str, prompt: str, schema: dict) -> tuple[dict, float]:
-        _progress(state["task_id"], f"{role} empieza (tope {p.models.timeout_s}s)")
+        tid, limit = state["task_id"], p.models.timeout_for(role)
+        writes = role in WRITERS
+        lap = f"vuelta {state.get('retries', 0) + 1}/{p.gates.max_retries + 1}, " if writes or role == "reviewer" else ""
+        _progress(tid, f"{role} empieza ({lap}tope {limit}s)")
         prompt = lucene_index.attach(p, state.get("requirement", ""), prompt)
         if role == "explorer":
             prompt = code_graph.attach(p, state.get("requirement", ""), prompt)
-        res = ctx.runner.run(AgentCall(role=role, prompt=prompt, system=prompts.system_prompt(role, p),
-                                       cwd=Path(state["workdir"]), grant=grant_for(role, p), model=getattr(p.models, role),
-                                       schema=schema, timeout_s=p.models.timeout_s, task_id=state["task_id"]))
-        db.event(state["task_id"], role, json.dumps(res.output, ensure_ascii=False)[:2000])
+        system = prompts.system_prompt(role, p)
+        for extra in range(p.models.timeout_retries + 1):
+            started = time.monotonic()
+            try:
+                res = ctx.runner.run(AgentCall(role=role, prompt=prompt, system=system, cwd=Path(state["workdir"]),
+                                               grant=grant_for(role, p), model=getattr(p.models, role), schema=schema,
+                                               timeout_s=limit, task_id=tid))
+                db.add_active(tid, time.monotonic() - started)
+                break
+            except AgentTimeout:
+                db.add_active(tid, time.monotonic() - started)
+                if extra >= p.models.timeout_retries:
+                    raise
+                db.event(tid, "timeout", f"{role} superó {limit}s; continúa ({extra + 1}/{p.models.timeout_retries})")
+                _progress(tid, f"{role} se pasó de {limit}s: sigue sobre lo que ya hizo "
+                               f"({extra + 1}/{p.models.timeout_retries})")
+                if extra == 0:
+                    prompt += CONTINUE_WRITER if writes else CONTINUE_READER
+        db.event(tid, role, json.dumps(res.output, ensure_ascii=False)[:2000])
         cost = state.get("cost_usd", 0.0) + res.cost_usd
         db.set_cost(state["task_id"], cost)
         _progress(state["task_id"], f"{role} terminó · ${cost:.4f}")
@@ -176,18 +249,28 @@ def build(ctx: Ctx, checkpointer) -> Any:
     def plan(state: TaskState) -> dict:
         """Planifica (Opus en opusplan), replanifica con las observaciones del gate o adopta un plan dado."""
         reset = {"given_plan": None, "plan_feedback": "", "plan_action": ""}
+        req = state["requirement"]
         given = state.get("given_plan")
         if given:
             out = prompts.normalize_plan(given)
             by = state.get("plan_by") or "chat"
             db.event(state["task_id"], "plan", f"plan de {by}: " + json.dumps(out, ensure_ascii=False)[:1900])
-            return {**reset, "plan": out, "plan_hash": digest(out), "plan_by": by}
+            return {**reset, "plan": out, "plan_hash": digest(out), "plan_by": by,
+                    "trace_gaps": tr.plan_gaps(req, out, p)}
         fb = state.get("plan_feedback", "")
         dossier = state.get("dossier") or None
-        prompt = (prompts.planner_revision_prompt(state["requirement"], state["mode"], state["plan"], fb, dossier) if fb
-                  else prompts.planner_prompt(state["requirement"], state["mode"], dossier))
+        prompt = (prompts.planner_revision_prompt(req, state["mode"], state["plan"], fb, dossier) if fb
+                  else prompts.planner_prompt(req, state["mode"], dossier, tr.ids_in(req, p)))
         out, cost = call(state, "planner", prompt, prompts.PLAN_SCHEMA)
-        return {**reset, "plan": out, "plan_hash": digest(out), "plan_by": "planner", "cost_usd": cost}
+        gaps = tr.plan_gaps(req, out, p)
+        if gaps:  # una sola vuelta automática: el planificador completa la traza antes de que nadie vea el plan
+            _progress(state["task_id"], f"el plan deja {len(gaps)} id(s) sin cubrir; el planificador lo completa")
+            out, cost = call({**state, "cost_usd": cost}, "planner",
+                             prompts.planner_revision_prompt(req, state["mode"], out, prompts.gaps_feedback(gaps), dossier),
+                             prompts.PLAN_SCHEMA)
+            gaps = tr.plan_gaps(req, out, p)
+        return {**reset, "plan": out, "plan_hash": digest(out), "plan_by": "planner", "cost_usd": cost,
+                "trace_gaps": gaps}
 
     def ux(state: TaskState) -> dict:
         """Valida la interfaz del plan. Sin interfaz en el proyecto, no se llama a nadie."""
@@ -218,6 +301,14 @@ def build(ctx: Ctx, checkpointer) -> Any:
         for q in pl.get("questions", []):
             if q not in asked:
                 db.add_backlog(p.slug, tid, "question", q, "Supuestos aplicados: " + "; ".join(pl.get("assumptions", [])))
+        for gap in state.get("trace_gaps", []):
+            title = f"Hueco de trazabilidad: {gap}"
+            if title not in asked:
+                db.add_backlog(p.slug, tid, "question", title, "El plan sigue adelante sin cubrirlo (full).")
+        for t in tr.out_of_scope(pl):
+            title = f"Fuera de alcance: {t['id']}"
+            if title not in asked:
+                db.add_backlog(p.slug, tid, "question", title, t.get("detail", ""))
         upd: dict = {"critical": crit}
         adr = pl.get("adr", {})
         if adr.get("needed") and adr.get("title") and not state.get("adr"):
@@ -233,6 +324,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
             return {"detail": "GATE-PLAN aprobado por el orquestador (full)"}
         rounds = state.get("plan_rounds", 0)
         warns = critical_reasons(state["plan"], p) if not crit else []
+        warns += [f"trazabilidad: {g}" for g in state.get("trace_gaps", [])]
         ux_note = state.get("ux") or {}
         if ux_note.get("verdict") == "changes_needed":
             warns.append("UX pide cambios: " + (ux_note.get("summary") or ""))
@@ -262,6 +354,13 @@ def build(ctx: Ctx, checkpointer) -> Any:
         groups = split(state.get("plan", {}).get("files", []))
         if not any(groups.values()):
             groups = {"implementer": []}
+        only = state.get("retry_roles")
+        if only:  # vuelta de corrección: solo las zonas implicadas en el fallo
+            groups = {r: fs for r, fs in groups.items() if r in only} or groups
+            _progress(state["task_id"], "corrige solo: " + ", ".join(r for r in WRITERS if r in groups))
+        # el relevo conserva lo que hicieron en la vuelta anterior las zonas que ahora no se repiten
+        handoff = [{**h, "summary": "(vuelta anterior) " + h.get("summary", "")}
+                   for h in state.get("handoff") or [] if only and h["role"] not in groups]
         cost, violations = state.get("cost_usd", 0.0), []
         for role in WRITERS:
             if role not in groups or (role != "implementer" and not groups[role]):
@@ -270,57 +369,112 @@ def build(ctx: Ctx, checkpointer) -> Any:
                 continue
             before = set(ws.changed_files(wd, baseline, p.workspace.ignore))
             state = {**state, "cost_usd": cost}
-            _, cost = call(state, role, prompts.writer_prompt(role, state["requirement"], state["plan"], groups[role],
-                                                              state.get("feedback", "")), prompts.IMPL_SCHEMA)
+            out, cost = call(state, role, prompts.writer_prompt(role, state["requirement"], state["plan"], groups[role],
+                                                                state.get("feedback", ""), handoff, state.get("dossier")),
+                             prompts.IMPL_SCHEMA)
+            handoff.append({"role": role, "summary": str(out.get("summary", ""))[:600],
+                            "verified": [v for v in out.get("verified", []) if isinstance(v, dict)][:10],
+                            "blocked": [str(b)[:300] for b in out.get("blocked", [])][:10]})
             for f in ws.changed_files(wd, baseline, p.workspace.ignore):
                 if f not in before and owner_of(f) != role:
                     violations.append(f"{f}: lo cambió {role} y esa ruta es de {owner_of(f)}")
+        blocked = [f"{h['role']}: {b}" for h in handoff for b in h["blocked"]]
+        if blocked and state["mode"] == "full":
+            seen = {r["title"] for r in db.backlog(p.slug) if r["task_id"] == state["task_id"]}
+            for b in blocked:
+                if f"Bloqueado: {b}"[:300] not in seen:
+                    db.add_backlog(p.slug, state["task_id"], "question", f"Bloqueado: {b}",
+                                   "Un agente no pudo hacerlo en su zona; la tarea siguió.")
         changed = ws.changed_files(wd, baseline, p.workspace.ignore)
-        return {"baseline": baseline, "changed": changed,
+        return {"baseline": baseline, "changed": changed, "handoff": handoff,
                 "violations": violations + check_changes(p.permissions, changed), "cost_usd": cost}
 
     def checks(state: TaskState) -> dict:
-        _progress(state["task_id"], "corriendo build, test y lint")
-        results = ws.run_checks(p, Path(state["workdir"]), CHECK_KINDS)
-        failed = [c for c in results if not c["ok"]]
-        _progress(state["task_id"], f"comandos: {len(results) - len(failed)} ok, {len(failed)} fallaron" if results
-                  else "sin comandos de build, test o lint")
+        wd = Path(state["workdir"])
+        started = time.monotonic()
+        try:
+            return _checks(state, wd)
+        finally:
+            db.add_active(state["task_id"], time.monotonic() - started)
+
+    def _checks(state: TaskState, wd: Path) -> dict:
+        setup = ws.run_setup(p, wd)
+        if setup:
+            _progress(state["task_id"], "entorno listo: " + ", ".join(f"{s['component']} setup" for s in setup))
+        _progress(state["task_id"], "corriendo " + ", ".join(CHECK_KINDS))
+        results = ws.run_checks(p, wd, CHECK_KINDS)
+        cited = tr.citation_check(p, state.get("plan", {}), wd, state.get("changed", []))
+        if cited:
+            results.append(cited)
+        failed = [c for c in results if not c["ok"] and not c.get("advisory")]
+        advisory = [c for c in results if not c["ok"] and c.get("advisory")]
+        _progress(state["task_id"], (f"comandos: {len(results) - len(failed) - len(advisory)} ok, {len(failed)} fallaron"
+                                     + (f", {len(advisory)} consultivo(s) con avisos" if advisory else ""))
+                  if results else "sin comandos de verificación")
         return {"checks": results}
 
-    def retry_checks(state: TaskState) -> dict:
-        failed = [c for c in state["checks"] if not c["ok"]]
+    def _next_retry(state: TaskState, feedback: str, what: str, roles: list[str] | None) -> dict:
+        """Cuenta la vuelta. Se deja de reintentar si el fallo es el mismo que el de la vuelta anterior (reintentar es
+        gastar) o si la tarea ya agotó su tiempo activo (`gates.max_task_minutes`)."""
         n = state.get("retries", 0) + 1
-        return {"feedback": "\n".join(f"- `{c['cmd']}` ({c['component']}) falló:\n{c['tail'][-1500:]}" for c in failed),
-                "retries": n, "diff_hash": digest({"checks": state["checks"], "n": n}),
-                "detail": f"comandos fallidos (intento {n})"}
+        fp = failure_print(feedback)
+        stop = max(n, p.gates.max_retries + 1)
+        if feedback.strip() and fp == state.get("feedback_hash"):
+            _progress(state["task_id"], f"{what}: el mismo fallo se repitió; se deja de reintentar")
+            return {"retries": stop, "feedback_hash": fp, "retry_roles": roles,
+                    "detail": f"{what}: el mismo fallo se repitió dos vueltas seguidas (intento {n})"}
+        budget = p.gates.max_task_minutes
+        row = db.task(state["task_id"], required=False)
+        used = float(row["active_s"]) / 60 if row else 0.0
+        if budget and used >= budget and n <= p.gates.max_retries:
+            _progress(state["task_id"], f"{what}: la tarea ya usó {used:.0f} de {budget} min; se deja de reintentar")
+            return {"retries": stop, "feedback_hash": fp, "retry_roles": roles,
+                    "detail": f"{what}: se agotó el tiempo de la tarea ({used:.0f} de {budget} min, intento {n})"}
+        return {"retries": n, "feedback_hash": fp, "retry_roles": roles, "detail": f"{what} (intento {n})"}
+
+    def retry_checks(state: TaskState) -> dict:
+        failed = [c for c in state["checks"] if not c["ok"] and not c.get("advisory")]
+        fb = "\n".join(f"- `{c['cmd']}` ({c['component']}) falló:\n{c['tail'][-1500:]}" for c in failed)
+        roles = roles_for_failure(failed, state.get("changed", []), state.get("plan", {}))
+        upd = _next_retry(state, fb, "comandos fallidos", roles)
+        return {**upd, "feedback": fb, "diff_hash": digest({"checks": state["checks"], "n": upd["retries"]})}
 
     def review(state: TaskState) -> dict:
         """Sin tope de archivos: el diff se revisa en partes y se aprueba solo si TODAS las partes se aprueban."""
         diffs = ws.file_diffs(_wd(state), state.get("changed", []))
         batches, clipped = ws.review_batches(diffs)
-        cost, approved, findings, summaries = state.get("cost_usd", 0.0), True, [], []
+        cost, approved, findings, summaries, verdicts = state.get("cost_usd", 0.0), True, [], [], []
         for i, b in enumerate(batches or [{"files": [], "text": ""}], 1):
             sub = {**state, "cost_usd": cost}
             out, cost = call(sub, "reviewer",
                              prompts.reviewer_prompt(state["requirement"], state["plan"], b["text"], state.get("checks", []),
                                                      part=(i, max(len(batches), 1)), part_files=b["files"],
-                                                     all_files=state.get("changed", []), clipped=clipped),
+                                                     all_files=state.get("changed", []), clipped=clipped,
+                                                     handoff=state.get("handoff")),
                              prompts.REVIEW_SCHEMA)
+            if not out.get("approved") or any(f.get("severity") in ("blocker", "major") for f in out.get("findings", [])):
+                learned = lessons.add(p.slug, out.get("lessons", []), origin=state["task_id"])
+                if learned:
+                    _progress(state["task_id"], f"lección guardada: {learned[0][:80]}")
             approved = approved and bool(out.get("approved"))
             findings += out.get("findings", [])
             summaries.append(out.get("summary", ""))
+            verdicts.append(out.get("traces", []))
+        merged = tr.merge_verdicts(verdicts)
+        findings += tr.missing_findings(state.get("plan", {}), merged)
         serious = [f for f in findings if f.get("severity") in ("blocker", "major")]
         ok = approved and not serious
         fb = "" if ok else ("\n".join(f"- [{f['severity']}] {f['file']}: {f['message']}" for f in serious)
                             or " ".join(summaries))
         review = {"approved": approved, "ok": ok, "summary": " | ".join(s for s in summaries if s), "findings": findings,
-                  "parts": len(batches), "files": len(diffs), "clipped": clipped}
+                  "parts": len(batches), "files": len(diffs), "clipped": clipped, "traces": merged}
         return {"review": review, "diff_hash": digest({"diff": diffs, "checks": state.get("checks", [])}),
                 "feedback": fb, "cost_usd": cost}
 
     def retry_review(state: TaskState) -> dict:
-        n = state.get("retries", 0) + 1
-        return {"retries": n, "detail": f"revisión no aprobada (intento {n})"}
+        serious = [f for f in state.get("review", {}).get("findings", []) if f.get("severity") in ("blocker", "major")]
+        roles = roles_for_findings(serious, state.get("plan", {})) if serious else None
+        return _next_retry(state, state.get("feedback", ""), "revisión no aprobada", roles)
 
     def escalate(state: TaskState) -> dict:
         """full: una violación de permisos es crítica. Se registra (una sola vez) antes de esperar a la persona."""
@@ -336,7 +490,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
         if not ok:
             return {"status": "aborted", "detail": f"intervención humana: {why}"}
         viol = "\n".join(f"- Revierte o justifica: {v}" for v in state.get("violations", []))
-        return {"retries": 0, "violations": [], "detail": "reintento aprobado",
+        return {"retries": 0, "violations": [], "detail": "reintento aprobado", "feedback_hash": "", "retry_roles": None,
                 "feedback": "\n".join(x for x in (state.get("feedback", ""), viol, decision.get("feedback", "")) if x)}
 
     def defer(state: TaskState) -> dict:
@@ -346,8 +500,21 @@ def build(ctx: Ctx, checkpointer) -> Any:
         db.add_backlog(p.slug, state["task_id"], "deferred", f"No se cerró: {state['title']}",
                        f"{state.get('detail', '')}\nÚltimas observaciones:\n{state.get('feedback', '')}\nCambios en {where}.")
         detail = f"enviada al backlog tras {state.get('retries', 0)} intentos"
+        evidence = _evidence(state, "deferred")
         _jira_report(state, f"[orq] La tarea quedó en el backlog del orquestador: {detail}.")
-        return {"status": "deferred", "detail": detail}
+        return {"status": "deferred", "detail": detail, "evidence": evidence}
+
+    def _evidence(state: TaskState, status: str) -> str | None:
+        """Reporte [V]/[S] de lo que de verdad quedó hecho. Un fallo al escribirlo no tumba la tarea."""
+        task = {"id": state["task_id"], "title": state.get("title", ""), "project": p.slug, "mode": state["mode"],
+                "status": status}
+        try:
+            path = tr.write_evidence(p, task, dict(state))
+        except OSError as e:
+            db.event(state["task_id"], "evidence", f"no se pudo escribir la evidencia: {e}")
+            return None
+        db.event(state["task_id"], "evidence", str(path))
+        return str(path)
 
     def _jira_report(state: TaskState, text: str, transition: bool = False) -> None:
         """Comenta (y si se permite, mueve) el ticket. Un fallo de Jira nunca tumba la tarea: va al backlog."""
@@ -368,7 +535,10 @@ def build(ctx: Ctx, checkpointer) -> Any:
             return {"detail": "GATE-CIERRE aprobado por el orquestador (full: comandos y revisión en verde)"}
         decision = interrupt({"gate": "CIERRE", "hash": state["diff_hash"], "changed": state.get("changed", []),
                               "push": _will_push(state["mode"]),
-                              "checks": [{k: c[k] for k in ("component", "kind", "cmd", "ok")} for c in state.get("checks", [])],
+                              "checks": [{**{k: c[k] for k in ("component", "kind", "cmd", "ok")},
+                                          "advisory": bool(c.get("advisory"))} for c in state.get("checks", [])],
+                              "warnings": _advisory_warnings(state) + [f"trazabilidad: {g}" for g in state.get("trace_gaps", [])]
+                              + [f"bloqueado ({h['role']}): {b}" for h in state.get("handoff", []) for b in h["blocked"]],
                               "review": state["review"]})
         ok, why = _decision_ok(decision, state["diff_hash"])
         if not ok:
@@ -394,6 +564,12 @@ def build(ctx: Ctx, checkpointer) -> Any:
         if clipped and mode == "full":
             db.add_backlog(p.slug, tid, "decision", f"Revisar a mano {len(clipped)} archivo(s) demasiado grandes",
                            "\n".join(clipped))
+        if mode == "full":
+            for c in state.get("checks", []):
+                if c.get("advisory") and not c["ok"]:
+                    db.add_backlog(p.slug, tid, "decision", f"{c['kind']} de {c['component']} con avisos: `{c['cmd']}`",
+                                   c.get("tail", "")[-3000:])
+        upd["evidence"] = _evidence(state, "done")
         commits = (ws.commit(wd, f"{tid}: {state['title']}", state.get("changed", []))
                    if p.permissions.git != "none" and wd.isolated else [])
         upd["commits"] = commits
@@ -409,6 +585,10 @@ def build(ctx: Ctx, checkpointer) -> Any:
                      transition=True)
         return upd
 
+    def _advisory_warnings(state: TaskState) -> list[str]:
+        return [f"{c['kind']} de {c['component']} con avisos (consultivo): `{c['cmd']}`"
+                for c in state.get("checks", []) if c.get("advisory") and not c["ok"]]
+
     def _will_push(mode: str) -> bool:
         return (p.permissions.git == "push_branch" and mode in p.permissions.push_modes and bool(p.workspace.remote)
                 and p.workspace.isolation != "in_place")
@@ -422,7 +602,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
             auto = state["mode"] == "full" and not f.get("needs_decision") and "full" in p.permissions.modes \
                 and len(spawned) < p.gates.max_auto_tasks
             if auto:
-                child = f"T-{datetime.now():%Y%m%d-%H%M%S}-{i}-{slugify(title)[:20]}"
+                child = db.new_task_id(title)
                 db.create_task(child, p.slug, title,
                                derived_requirement(state["task_id"], state["title"], state.get("requirement", ""),
                                                    req or title),
@@ -449,7 +629,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
         return "checks"
 
     def after_checks(state: TaskState) -> str:
-        return "review" if all(c["ok"] for c in state.get("checks", [])) else "retry_checks"
+        return "review" if all(c["ok"] or c.get("advisory") for c in state.get("checks", [])) else "retry_checks"
 
     def after_retry(state: TaskState) -> str:
         if state["retries"] <= p.gates.max_retries:

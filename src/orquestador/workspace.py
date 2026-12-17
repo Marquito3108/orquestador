@@ -288,8 +288,43 @@ def push(wd: Workdir, remote: str, commits: list[dict]) -> list[str]:
 
 # ---------------------------------------------------------------- comandos del proyecto (los corre el orquestador)
 
+def _run(cmd: str, cwd: Path, timeout_s: int, kind: str) -> tuple[bool, int, str]:
+    try:
+        proc = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout_s)
+        return proc.returncode == 0, proc.returncode, proc.stdout + proc.stderr
+    except subprocess.TimeoutExpired as e:
+        partial = ""
+        for chunk in (e.stdout, e.stderr):
+            if chunk:
+                partial += chunk.decode("utf-8", "replace") if isinstance(chunk, bytes) else chunk
+        hint = (" Si las pruebas ya pasaron, la suite no terminó sola: algo queda abierto (conexión a BD, servidor, "
+                "timer). Ciérralo al final de las pruebas en vez de subir el tope." if kind in ("test", "e2e") else "")
+        return False, -1, f"{partial[-2000:]}\ntimeout ({timeout_s}s).{hint}"
+
+
+def run_setup(profile: ProjectProfile, workdir: Path) -> list[dict]:
+    """Levanta lo que las pruebas necesitan (BD, colas) antes de los checks. Un fallo aquí no es del código de la tarea:
+    se lanza OrqError, la tarea queda `failed` y `orq run` reintenta el paso (ADR 0015)."""
+    done = []
+    for comp in profile.components:
+        cwd = workdir / comp.path
+        cmd = comp.commands.setup
+        if not cmd or not cwd.is_dir():
+            continue
+        ok, code, out = _run(cmd, cwd, profile.gates.command_timeout_s, "setup")
+        if not ok:
+            raise OrqError(f"setup de {comp.name} (`{cmd}`) falló con código {code}: el entorno de pruebas no está listo.\n"
+                           f"{out[-1500:]}")
+        done.append({"component": comp.name, "kind": "setup", "cmd": cmd, "ok": True, "code": code, "tail": out[-500:]})
+    return done
+
+
 def run_checks(profile: ProjectProfile, workdir: Path, kinds: tuple[str, ...]) -> list[dict]:
+    """Corre los comandos del perfil. Los tipos de `quality.advisory_checks` (audit, por omisión) se reportan pero no
+    hacen fallar la tarea: suelen señalar deuda previa que el agente no puede resolver en su zona."""
     results = []
+    advisory = set(profile.quality.advisory_checks)
     for comp in profile.components:
         cwd = workdir / comp.path
         if not cwd.is_dir():  # multi_repo: solo existen los componentes que toca la tarea
@@ -297,12 +332,7 @@ def run_checks(profile: ProjectProfile, workdir: Path, kinds: tuple[str, ...]) -
         for kind, cmd in comp.commands.items():
             if kind not in kinds:
                 continue
-            try:
-                proc = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                                      errors="replace", timeout=profile.gates.command_timeout_s)
-                ok, code, out = proc.returncode == 0, proc.returncode, proc.stdout + proc.stderr
-            except subprocess.TimeoutExpired:
-                ok, code, out = False, -1, f"timeout ({profile.gates.command_timeout_s}s)"
+            ok, code, out = _run(cmd, cwd, profile.gates.command_timeout_s, kind)
             results.append({"component": comp.name, "kind": kind, "cmd": cmd, "ok": ok, "code": code,
-                            "tail": out[-3000:]})
+                            "tail": out[-3000:], "advisory": kind in advisory})
     return results

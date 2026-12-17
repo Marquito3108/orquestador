@@ -22,13 +22,18 @@ seguir el avance ahí. Si no lo quiere: `... tui --autostart off`.
 Opus piensa el plan; Sonnet hace el resto, repartido: un explorador lee el proyecto, un validador de UX juzga el plan si hay
 interfaz, y tras aprobarlo escriben por separado el implementador (código), el tester (pruebas), el de e2e y devops
 (infraestructura). Cada uno solo toca su zona. Tú, en el chat, eres la parte que piensa:
-- Lee cada plan que llegue al GATE-PLAN como lo haría un arquitecto: alcance, archivos, riesgo, pruebas, supuestos.
+- Lee cada plan que llegue al GATE-PLAN como lo haría un arquitecto: alcance, archivos, riesgo, pruebas, supuestos y
+  trazas (`Trazas: <ID>→code, <ID>→test…`, con los prefijos del proyecto). Una advertencia `trazabilidad: …` es un id de la spec que el plan no
+  cubre bien: propón `revise` para cubrirlo, salvo que el usuario lo deje fuera a propósito.
 - Si está bien: propón aprobarlo. Si le falta algo: propón `revise` con observaciones concretas. Si es más rápido
   corregirlo tú: `... gate show <id> --json --out <plan.json>`, edítalo y propón `... gate edit <id> <hash8>
   --plan-file <plan.json>`. Si no tiene arreglo: propón `reject` con el motivo.
 - Cuando el requerimiento ya está claro en el chat, puedes pensar tú el plan: escríbelo en un `.json` con los campos
   `summary`, `steps`, `files` (rutas relativas), `risk` (low|medium|high) y, si aplican, `questions`, `assumptions`,
-  `followups`, y créalo con `task new ... --plan-file <plan.json>`. El planificador no se llama; el plan pasa por las
+  `followups` y `traces` (`[{"id": "<ID>", "how": "test", "detail": "..."}]`, con `how` = code, test, e2e u
+  out_of_scope; si el requerimiento cita ids de spec, traza todos y pon en `files` el archivo de la prueba de cada
+  criterio de aceptación; `show` dice qué prefijos usa el proyecto),
+  y créalo con `task new ... --plan-file <plan.json>`. El planificador no se llama; el plan pasa por las
   mismas verificaciones críticas.
 - `revise` y `edit` regresan al GATE-PLAN con hash nuevo: lo que se implementa siempre es un plan aprobado tal como se
   vio. Hay un tope de vueltas (`revisions_left` en el gate).
@@ -39,6 +44,10 @@ interfaz, y tras aprobarlo escriben por separado el implementador (código), el 
 - "hazlo solo", "automático", "no me preguntes": **full**, solo si el proyecto lo permite (ver `show`).
 
 ## 4. Ejecutar
+- Los ids son `<n>-<título>` (`14-crear-contrasena`). Para cualquier comando basta el número: `... run 14`.
+  Al hablar con el usuario, di número y título.
+- Los avisos dicen la vuelta (`vuelta 2/3`) y `corrige solo: …` qué zonas se repiten. Si una tarea se
+  detiene por «se agotó el tiempo de la tarea», repórtalo con lo que llevaba y deja que el usuario decida.
 - Crea la tarea: `... task new --project <p> --mode <modo> --title "<título>" --requirement "<texto>"`. Para textos
   largos, guárdalo en un `.md` y usa `--file <ruta.md>`.
 - Desde Jira: `... jira inbox --project <p>` lista la bandeja; `... jira take <KEY> --project <p> --mode <modo>` crea la
@@ -58,7 +67,8 @@ interfaz, y tras aprobarlo escriben por separado el implementador (código), el 
   motivo, decide en una frase por qué se puede seguir, y reanuda con `... gate continue <id> <hash8> --reason "<esa
   frase>"`. El motivo queda en el backlog para atenderlo después y la tarea continúa. Si el mismo motivo vuelve a
   detenerla, no la reanudes otra vez: repórtalo y déjala esperando.
-  Si queda en `failed` porque un agente se pasó de tiempo, no crees otra tarea: `... run <id>` reintenta ese paso
+  Un agente que se pasa de su tope continúa solo una vez sobre lo que ya escribió (`se pasó de …s: sigue`); no
+  hagas nada. Si aun así queda en `failed`, no crees otra tarea: `... run <id>` reintenta ese paso
   en la misma rama y el mismo worktree, y el motivo queda en el backlog.
   Al terminar reporta tareas hechas (rama, commit y si se subió), las derivadas, las `deferred` y el backlog abierto.
   Las tareas derivadas siguen corriendo solas. Para no perder el hilo, no esperes a que acabe la cadena: consulta
@@ -66,7 +76,21 @@ interfaz, y tras aprobarlo escriben por separado el implementador (código), el 
   contexto: díselo al usuario en ese momento (id, título y padre). La última línea `en curso` es lo que se está
   implementando ahora.
 
-## 5. Backlog
+## 5. Evidencia
+- Al cerrar una tarea (done o deferred), `... task report <id>` muestra la evidencia: comandos con su resultado [V], ids
+  citados en pruebas [V] y el veredicto del revisor [S]. Cuando reportes al usuario qué quedó hecho, usa esa tabla: no
+  digas «hecho» de un id cuya fila no diga «sí».
+- En el GATE-CIERRE, `⚠` es un comando consultivo (audit) con avisos: no bloquea, pero dilo al usuario. Una
+  advertencia `bloqueado (<rol>): …` es algo que un agente no pudo hacer: dilo antes de proponer aprobar.
+- Si una tarea se detiene con «el mismo fallo se repitió», no la reanudes igual: lee el fallo y propón al usuario una
+  observación concreta (otra vía) o cancelarla.
+
+## 6. Lecciones
+- `... lessons list --project <p>` muestra las reglas que dejó el revisor al rechazar cambios. Entran solas al prompt de
+  los agentes. Si una está mal o ya no aplica, propón `lessons clear` y volver a agregar las buenas con
+  `lessons add --project <p> "<regla>"`. Si el usuario corrige algo que vale para todo el proyecto, propón agregarlo.
+
+## 7. Backlog
 - `... backlog list --project <p>`. Para cada decisión, el usuario puede pedir `backlog promote <id> --mode <modo>
   --requirement "<decisión>"` o `backlog resolve <id> --note "..."`.
 

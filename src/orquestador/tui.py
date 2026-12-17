@@ -211,11 +211,11 @@ def render(snap: dict, project: str | None = None, height: int | None = None) ->
     legend = Text.assemble(
         ("hecho ", "green"), ("en curso ", "cyan"), ("gate ", "yellow"),
         ("diferida ", "magenta"), ("pendiente ", "blue"), ("fallo ", "red"))
-    t = _table("Tarea", "Proyecto", "Modo", "Estado", "Padre", "USD", "Detalle")
+    t = _table("Tarea", "Título", "Proyecto", "Modo", "Estado", "Padre", "USD", "Detalle")
     for r in snap["tasks"][:lim["tasks"]]:
         style = STATUS_STYLE.get(r["status"], "")
-        t.add_row(r["id"], r["project"], r["mode"], _status(r["status"]), r["parent"] or "-",
-                  _usd(_row_cost(r)), (r["detail"] or "").replace("\n", " "), style=style)
+        t.add_row(r["id"], (r["title"] or "").replace("\n", " "), r["project"], r["mode"], _status(r["status"]),
+                  r["parent"] or "-", _usd(_row_cost(r)), (r["detail"] or "").replace("\n", " "), style=style)
     g = _table("Tarea", "Gate", "Hash", "Aprobar")
     for r in snap["gates"][:lim["gates"]]:
         gate = json.loads(r["pending_gate"] or "{}")

@@ -34,6 +34,9 @@ NODE_FRAMEWORKS = {
     "single-spa": "single-spa", "@playwright/test": "playwright", "cypress": "cypress", "jest": "jest", "vitest": "vitest",
     "prisma": "prisma", "typeorm": "typeorm",
 }
+# Auditoría de dependencias de producción, solo altas y críticas (ADR 0020). Es consultiva por omisión.
+NODE_AUDIT = {"npm": "npm audit --omit=dev --audit-level=high", "pnpm": "pnpm audit --prod --audit-level high",
+              "yarn": "yarn audit --groups dependencies --level high"}
 UI = {"angular", "react", "nextjs", "vue", "nuxt", "svelte", "sveltekit", "astro", "solid"}
 SERVER_JS = {"express", "nestjs", "fastify", "koa", "hono"}
 PY_FRAMEWORKS = {"django": "django", "fastapi": "fastapi", "flask": "flask", "streamlit": "streamlit", "typer": "typer",
@@ -120,9 +123,17 @@ def _node(d: Path, files: set[str], root: Path) -> Component | None:
             break
     scripts = pkg.get("scripts", {})
     run = (lambda s: f"{pm} run {s}") if pm != "yarn" else (lambda s: f"yarn {s}")
+    e2e = next((s for s in ("e2e", "test:e2e", "e2e:ci") if s in scripts), None)
+    has_deps = bool(pkg.get("dependencies"))
+    exec_ = {"npm": "npx", "pnpm": "pnpm exec", "yarn": "yarn", "bun": "bunx"}[pm]
+    e2e_cmd = run(e2e) if e2e else (
+        f"{exec_} playwright test" if any(f.startswith("playwright.config.") for f in files) else
+        f"{exec_} cypress run" if any(f.startswith("cypress.config.") for f in files) else None)
     cmds = Commands(build=run("build") if "build" in scripts else None,
                     test=(f"{pm} test" if "test" in scripts and "no test specified" not in scripts["test"] else None),
                     lint=run("lint") if "lint" in scripts else None,
+                    e2e=e2e_cmd,
+                    audit=NODE_AUDIT.get(pm) if has_deps else None,
                     run=run("start") if "start" in scripts else (run("dev") if "dev" in scripts else None))
     ts = "typescript" in deps or "tsconfig.json" in files
     kind = ("movil" if {"react-native", "expo", "ionic"} & set(fw) else "escritorio" if "electron" in fw
@@ -155,6 +166,8 @@ def _python(d: Path, files: set[str], root: Path) -> Component | None:
             "cli" if is_cli or {"typer", "click"} & set(fw) else "libreria")
     cmds = Commands(test=f"{prefix}pytest" if has_tests else None,
                     lint=f"{prefix}ruff check ." if "ruff" in text else None,
+                    audit=(("python -m pip_audit" if pm == "pip" else f"{prefix}pip-audit") if "pip-audit" in text
+                           else None),
                     run="python manage.py runserver" if "django" in fw and "manage.py" in files else None)
     return Component(name=name, path=_rel(root, d), kind=kind, languages=["python"], frameworks=fw,
                      package_manager=pm, commands=cmds)
@@ -210,13 +223,16 @@ def _simple(d: Path, files: set[str], root: Path) -> Component | None:
         fw = sorted({n for k, n in (("laravel/framework", "laravel"), ("symfony/", "symfony")) if k in text})
         return Component(name=d.name, path=_rel(root, d), kind="backend" if fw else "libreria", languages=["php"],
                          frameworks=fw, package_manager="composer",
-                         commands=Commands(test="vendor/bin/phpunit" if "phpunit" in text else None))
+                         commands=Commands(test="vendor/bin/phpunit" if "phpunit" in text else None,
+                                           audit="composer audit --no-dev"))
     if "Gemfile" in files:
         text = _read(d / "Gemfile")
         fw = ["rails"] if "rails" in text else []
         return Component(name=d.name, path=_rel(root, d), kind="backend" if fw else "libreria", languages=["ruby"],
                          frameworks=fw, package_manager="bundler",
-                         commands=Commands(test="bundle exec rspec" if "rspec" in text else "bundle exec rake test"))
+                         commands=Commands(test="bundle exec rspec" if "rspec" in text else "bundle exec rake test",
+                                           audit="bundle exec bundle-audit check --update" if "bundler-audit" in text
+                                           else None))
     if "pubspec.yaml" in files:
         flutter = "flutter:" in _read(d / "pubspec.yaml")
         return Component(name=d.name, path=_rel(root, d), kind="movil" if flutter else "libreria", languages=["dart"],

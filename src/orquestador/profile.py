@@ -69,14 +69,21 @@ class _Model(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+CHECK_KINDS = ("build", "test", "lint", "e2e", "audit")
+
+
 class Commands(_Model):
     build: str | None = None
     test: str | None = None
     lint: str | None = None
+    e2e: str | None = None     # pruebas de extremo a extremo (contra el backend real; ADR 0020)
+    audit: str | None = None   # auditoría de dependencias (npm audit, pip-audit…); consultiva por omisión
+    setup: str | None = None   # levanta lo que las pruebas necesitan (BD, colas) antes de los checks; no es un check
     run: str | None = None
 
     def items(self) -> list[tuple[str, str]]:
-        return [(k, v) for k, v in (("build", self.build), ("test", self.test), ("lint", self.lint)) if v]
+        """Comandos de verificación que corre el orquestador, en orden."""
+        return [(k, v) for k in CHECK_KINDS if (v := getattr(self, k))]
 
 
 class Component(_Model):
@@ -147,7 +154,23 @@ class Models(_Model):
     e2e: str = "sonnet"
     devops: str = "sonnet"      # solo infraestructura
     reviewer: str = "sonnet"
-    timeout_s: int = 1200
+    timeout_s: int = 1200              # tope por llamada de agente
+    timeouts: dict[str, int] = {}      # tope propio por rol (p. ej. {implementer = 2400, reviewer = 600})
+    timeout_retries: int = Field(1, ge=0, le=3)  # veces que un agente cortado por tiempo continúa sobre lo que ya hizo
+
+    @field_validator("timeouts")
+    @classmethod
+    def _timeouts(cls, v: dict[str, int]) -> dict[str, int]:
+        roles = {"explorer", "planner", "ux", "implementer", "tester", "e2e", "devops", "reviewer"}
+        bad = [k for k in v if k not in roles]
+        if bad:
+            raise ValueError(f"roles desconocidos en timeouts: {bad} (usa {', '.join(sorted(roles))})")
+        if any(s < 60 for s in v.values()):
+            raise ValueError("cada tope de timeouts debe ser de al menos 60 s")
+        return v
+
+    def timeout_for(self, role: str) -> int:
+        return self.timeouts.get(role, self.timeout_s)
 
     @property
     def preset(self) -> str:
@@ -163,6 +186,7 @@ class Gates(_Model):
     command_timeout_s: int = 900
     max_auto_tasks: int = Field(10, ge=0, le=100)  # full: tareas que el orquestador puede lanzarse solo por corrida de `orq auto`
     max_plan_revisions: int = Field(5, ge=0, le=20)  # vueltas de `gate revise|edit` sobre el plan de una tarea
+    max_task_minutes: int = Field(0, ge=0)  # tiempo activo (agentes + comandos) por tarea antes de dejar de reintentar; 0 = sin tope
 
 
 class Workspace(_Model):
@@ -207,6 +231,68 @@ class Jira(_Model):
         return self
 
 
+class Traceability(_Model):
+    """Ids de spec que el plan debe cubrir y la evidencia que se exige (ADR 0019).
+
+    Nada viene fijo: cada proyecto declara sus prefijos (el init los propone a partir del corpus). Sin prefijos ni
+    `id_pattern`, no se traza nada y el flujo es el de siempre."""
+    enabled: bool = True
+    prefixes: list[str] = []        # p. ej. los que use la spec del proyecto: REQ, US, AC, RN, HU…
+    id_pattern: str = ""            # avanzado: expresión regular propia; reemplaza a `prefixes`
+    test_prefixes: list[str] = []   # prefijos de criterios de aceptación: solo cuentan con una prueba que los cite
+
+    @field_validator("prefixes", "test_prefixes")
+    @classmethod
+    def _prefixes(cls, v: list[str]) -> list[str]:
+        out = [p.strip().upper().rstrip("-") for p in v if p.strip()]
+        bad = [p for p in out if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,11}", p)]
+        if bad:
+            raise ValueError(f"prefijos inválidos {bad}: letras y dígitos, empezando por letra (p. ej. REQ, AC)")
+        return list(dict.fromkeys(out))
+
+    @field_validator("id_pattern")
+    @classmethod
+    def _pattern(cls, v: str) -> str:
+        try:
+            re.compile(v)
+        except re.error as e:
+            raise ValueError(f"id_pattern no es una expresión regular válida: {e}") from e
+        return v
+
+    def pattern(self) -> str | None:
+        if not self.enabled:
+            return None
+        if self.id_pattern:
+            return self.id_pattern
+        if not self.prefixes:
+            return None
+        return r"\b(?:" + "|".join(re.escape(p) for p in self.prefixes) + r")-\d+\b"
+
+
+class Quality(_Model):
+    """Lo que se exige a los agentes y a los comandos, sin atarse a un stack ni a un proyecto (ADR 0020).
+    El init propone los valores según lo que detecta; aquí solo hay neutros."""
+    real_backend_e2e: bool = True               # si el proyecto tiene backend, el e2e no simula su propia API
+    viewports: list[int] = []                   # anchos (px) que el e2e recorre; vacío = los que el producto soporte
+    ui_language: str = ""                       # idioma de la interfaz; vacío = el que ya usa el proyecto
+    advisory_checks: list[str] = ["audit"]      # sus fallos se reportan pero no provocan reintentos
+
+    @field_validator("viewports")
+    @classmethod
+    def _viewports(cls, v: list[int]) -> list[int]:
+        if any(w < 200 or w > 8000 for w in v):
+            raise ValueError(f"viewports fuera de rango (200-8000 px): {v}")
+        return sorted(dict.fromkeys(v))
+
+    @field_validator("advisory_checks")
+    @classmethod
+    def _advisory(cls, v: list[str]) -> list[str]:
+        bad = [k for k in v if k not in CHECK_KINDS]
+        if bad:
+            raise ValueError(f"advisory_checks inválidos {bad}: usa {', '.join(CHECK_KINDS)}")
+        return list(dict.fromkeys(v))
+
+
 class CodeGraph(_Model):
     """Mapa estructural del código vía Graphify (ADR 0018). El grafo vive en ORQ_HOME, no en el proyecto."""
     enabled: bool = False
@@ -232,6 +318,8 @@ class ProjectProfile(_Model):
     workspace: Workspace = Workspace()
     jira: Jira = Jira()
     code_graph: CodeGraph = CodeGraph()
+    trace: Traceability = Traceability()
+    quality: Quality = Quality()
 
     @field_validator("root")
     @classmethod

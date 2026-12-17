@@ -5,7 +5,6 @@ import argparse
 import getpass
 import json
 import os
-from datetime import datetime
 from pathlib import Path
 
 from rich.console import Console
@@ -67,6 +66,9 @@ def parser() -> argparse.ArgumentParser:
     te.add_argument("task_id")
     ts = tsub.add_parser("status", help="estado y último aviso de una tarea; sale enseguida")
     ts.add_argument("task_id")
+    tr_ = tsub.add_parser("report", help="evidencia de cierre [V]/[S]: comandos, ids trazados y qué quedó hecho")
+    tr_.add_argument("task_id")
+    tr_.add_argument("--json", action="store_true", help="la evidencia en JSON en vez de Markdown")
     tc = tsub.add_parser("cancel", help="marca la tarea como aborted: run y gate ya no la reanudan")
     tc.add_argument("task_id")
     tc.add_argument("--reason", required=True)
@@ -137,6 +139,15 @@ def parser() -> argparse.ArgumentParser:
     ast.add_argument("status")
     ast.add_argument("--project")
 
+    le = sub.add_parser("lessons", help="lecciones del proyecto: reglas que salieron de errores de los agentes")
+    lsub = le.add_subparsers(dest="lcmd", required=True)
+    for name, help_ in (("list", "lecciones guardadas"), ("add", "agrega una lección escrita por una persona"),
+                        ("clear", "las borra todas")):
+        lp = lsub.add_parser(name, help=help_)
+        lp.add_argument("--project")
+        if name == "add":
+            lp.add_argument("text")
+
     sub.add_parser("graph", help="grafo LangGraph en Mermaid")
 
     tu = sub.add_parser("tui", help="panel en vivo: tareas, gasto, gates, backlog y eventos")
@@ -197,6 +208,8 @@ def _report(res: dict, task_id: str, db: Db | None = None) -> None:
         console.print(f"Revisión en {r['parts']} partes sobre {r['files']} archivos")
     if v.get("adr"):
         console.print(f"ADR propuesto: {v['adr']}")
+    if v.get("evidence"):
+        console.print(f"Evidencia: {v['evidence']}  ·  orq task report {task_id}")
 
 
 def _print_plan(plan: dict) -> None:
@@ -210,6 +223,8 @@ def _print_plan(plan: dict) -> None:
         console.print(f"  [dim]supuesto: {a}[/]")
     for f in plan.get("followups", []):
         console.print(f"  → {f.get('title')}" + (" (requiere decisión)" if f.get("needs_decision") else ""))
+    if plan.get("traces"):
+        console.print("  Trazas: " + ", ".join(f"{t['id']}→{t.get('how')}" for t in plan["traces"]))
     if plan.get("adr", {}).get("needed"):
         console.print(f"  ADR: {plan['adr'].get('title')}")
 
@@ -225,9 +240,12 @@ def _print_gate(gate: dict) -> None:
     for w in gate.get("warnings", []) + gate.get("violations", []):
         console.print(f"  [red]! {w}[/]")
     for c in gate.get("checks", []):
-        console.print(f"  {'✔' if c['ok'] else '✘'} {c['component']} {c['kind']}: {c['cmd']}")
+        mark = "✔" if c["ok"] else ("⚠" if c.get("advisory") else "✘")
+        console.print(f"  {mark} {c['component']} {c['kind']}: {c['cmd']}")
     if gate.get("review"):
         console.print(f"  Revisión: {gate['review'].get('summary', '')}")
+        for tid, v in (gate["review"].get("traces") or {}).items():
+            console.print(f"    {tid}: {v['verdict']}" + (f" — {v['note']}" if v.get("note") else ""))
     if gate.get("changed"):
         console.print("  Cambios: " + ", ".join(gate["changed"]))
     if gate.get("reason"):
@@ -251,12 +269,22 @@ def _show_profile(p: prof.ProjectProfile) -> None:
                   f"impl {p.models.implementer} · rev {p.models.reviewer}")
     console.print(f"Límites: reintentos {p.gates.max_retries} · tareas automáticas por corrida {p.gates.max_auto_tasks} "
                   f"· timeout de comandos {p.gates.command_timeout_s}s")
+    per_role = ", ".join(f"{k} {v}s" for k, v in p.models.timeouts.items())
+    console.print(f"Tiempo: tope por agente {p.models.timeout_s}s" + (f" ({per_role})" if per_role else "")
+                  + f" · continúa {p.models.timeout_retries} vez/veces si se corta · por tarea "
+                  + (f"{p.gates.max_task_minutes} min activos" if p.gates.max_task_minutes else "sin tope"))
     push = (f"sube a {p.workspace.remote} en {', '.join(perms.push_modes)}" if perms.git == "push_branch"
             else "no sube cambios")
     console.print(f"Espacio: {p.workspace.isolation} (base {p.workspace.base_branch or 'rama actual'}) · {push}")
     j = p.jira
     console.print(f"Jira: {f'{j.host} ({j.write}), auto: etiqueta {j.auto_label!r} en modo {j.auto_mode}' if j.enabled else 'no'}")
     console.print("Índice Lucene: " + (", ".join(p.corpus) or "sin documentos declarados"))
+    t, q = p.trace, p.quality
+    ids = (f"patrón `{t.id_pattern}`" if t.id_pattern else f"prefijos {', '.join(t.prefixes)}") if t.pattern() else "no"
+    console.print(f"Trazabilidad: {ids}" + (f" (con prueba: {', '.join(t.test_prefixes)})" if t.test_prefixes else ""))
+    console.print(f"Calidad: e2e {'contra el backend real' if q.real_backend_e2e else 'libre'} · anchos "
+                  f"{', '.join(map(str, q.viewports)) or 'los que soporte el producto'} · interfaz en "
+                  f"{q.ui_language or 'su idioma actual'} · consultivos {', '.join(q.advisory_checks) or 'ninguno'}")
     cg = p.code_graph
     if cg.enabled:
         console.print(f"Mapa de código: sí (excluir pruebas: {'sí' if cg.exclude_tests else 'no'}"
@@ -278,6 +306,8 @@ def main(argv: list[str] | None = None) -> int:
             console.print("[dim]TUI abierto en otra terminal (python -m orquestador tui --autostart off para no abrirlo solo)[/]")
     db = Db()
     try:
+        if getattr(args, "task_id", None):  # `orq run 14` vale igual que el id completo
+            args.task_id = db.resolve_id(args.task_id)
         return _dispatch(args, db)
     except OrqError as e:
         console.print(f"[red]Error:[/] {e}")
@@ -342,6 +372,8 @@ def _dispatch(args, db: Db) -> int:
         return _gate(args, db)
     elif args.cmd == "adr":
         return _adr(args)
+    elif args.cmd == "lessons":
+        return _lessons(args)
     elif args.cmd == "graph":
         print(mermaid())
     elif args.cmd == "tui":
@@ -373,6 +405,24 @@ def _jira(args, db: Db) -> int:
     return 0
 
 
+def _lessons(args) -> int:
+    from . import lessons
+
+    p = prof.resolve(args.project)
+    if args.lcmd == "list":
+        rows = lessons.all_(p.slug)
+        if not rows:
+            console.print(f"{p.slug} no tiene lecciones todavía.")
+        for i, r in enumerate(rows, 1):
+            print(f"{i}. {r['text']}  [{r['origin']}, {r['ts']}]", flush=True)
+    elif args.lcmd == "add":
+        added = lessons.add(p.slug, [args.text], origin="persona")
+        console.print("Lección guardada." if added else "No se guardó: está vacía, es muy corta o ya existe.")
+    else:
+        console.print(f"{lessons.clear(p.slug)} lección(es) borradas de {p.slug}.")
+    return 0
+
+
 def _task(args, db: Db) -> int:
     if args.tcmd == "new":
         p = prof.resolve(args.project)
@@ -380,7 +430,7 @@ def _task(args, db: Db) -> int:
             raise OrqError(f"el proyecto {p.slug} no permite el modo {args.mode} (permitidos: {', '.join(p.permissions.modes)})")
         req = args.file.read_text(encoding="utf-8") if args.file else args.requirement
         plan = normalize_plan(_read_json(args.plan_file)) if args.plan_file else None
-        task_id = args.id or f"T-{datetime.now():%Y%m%d-%H%M%S}-{prof.slugify(args.title)[:20]}"
+        task_id = args.id or db.new_task_id(args.title)
         db.upsert_project(p.slug, p.name, p.root, str(prof.paths.profile_path(p.slug)))
         db.create_task(task_id, p.slug, args.title, req, args.mode, plan=plan)
         console.print(f"Tarea [bold]{task_id}[/] creada ({p.slug}, {args.mode}). Ejecuta: orq run {task_id}")
@@ -397,10 +447,19 @@ def _task(args, db: Db) -> int:
         events = db.events(args.task_id)
         last = events[-1] if events else None
         print(f"{row['id']} {row['status']} {row['detail']}", flush=True)
+        print(f"título {row['title']} · tiempo activo {float(row['active_s'] or 0) / 60:.1f} min · "
+              f"${float(row['cost_usd'] or 0):.4f}", flush=True)
         if last:
             print(f"último {last['ts']} {last['kind']} {str(last['detail'])[:240]}", flush=True)
         for child in db.children(args.task_id):
             print(f"DERIVADA {child['id']} {child['status']} {child['title']}", flush=True)
+    elif args.tcmd == "report":
+        row = db.task(args.task_id)
+        base = prof.paths.evidence_dir(row["project"]) / args.task_id
+        f = base.with_suffix(".json" if args.json else ".md")
+        if not f.is_file():
+            raise OrqError(f"la tarea {args.task_id} no tiene evidencia todavía: se escribe al cerrar (done o deferred)")
+        print(f.read_text(encoding="utf-8"), flush=True)
     elif args.tcmd == "cancel":
         db.cancel(args.task_id, args.reason)
         console.print(f"Tarea [bold]{args.task_id}[/] cancelada. run y gate ya no la reanudan.")
@@ -477,7 +536,7 @@ def _backlog(args, db: Db) -> int:
         p = prof.load_slug(item["project"])
         if args.mode not in p.permissions.modes:
             raise OrqError(f"el proyecto {p.slug} no permite el modo {args.mode}")
-        task_id = f"T-{datetime.now():%Y%m%d-%H%M%S}-{prof.slugify(item['title'])[:20]}"
+        task_id = db.new_task_id(item["title"])
         req = args.requirement or f"{item['title']}\n\n{item['detail']}"
         db.create_task(task_id, p.slug, item["title"], req, args.mode, parent=item["task_id"])
         db.resolve_backlog(args.item_id, f"convertido en {task_id}", status="promoted")

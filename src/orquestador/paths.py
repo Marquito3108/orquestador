@@ -65,6 +65,13 @@ def graphify_tool_dir() -> Path:
     return p
 
 
+def evidence_dir(slug: str) -> Path:
+    """Reporte de evidencia de cada tarea (ADR 0019): fuera del proyecto, como todo lo del orquestador."""
+    p = home() / "evidence" / slug
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
 def logs_dir() -> Path:
     p = home() / "logs"
     p.mkdir(parents=True, exist_ok=True)

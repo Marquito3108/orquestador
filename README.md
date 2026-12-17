@@ -14,9 +14,16 @@ No hay tope de archivos por tarea: los cambios grandes se revisan por partes (AD
 
 El trabajo se reparte entre agentes. El explorador lee el proyecto, el planificador (Opus) arma el plan y, si hay interfaz,
 un validador de UX lo juzga. Tras aprobarlo, escriben por separado el implementador (código), el tester (pruebas), el de
-e2e y devops (infraestructura): cada uno solo en los archivos de su zona, y el orquestador corre build, test y lint. El
+e2e y devops (infraestructura): cada uno solo en los archivos de su zona. El orquestador levanta el entorno (`setup`) y
+corre build, test, lint, e2e y audit (audit es consultivo). El
 revisor juzga el diff. En `verify` el flujo termina en el plan; en `supervised` una persona aprueba cada gate; en `full`
-el orquestador sigue y solo se detiene en lo crítico. Si un agente se pasa de tiempo, la tarea queda en `failed` y el mismo `orq run` reintenta ese paso sobre la rama que ya tenía.
+el orquestador sigue y solo se detiene en lo crítico. Si un agente se pasa de su tope, continúa una vez sobre lo que ya
+escribió; si vuelve a pasarse, la tarea queda en `failed` y el mismo `orq run` reintenta ese paso sobre la rama que ya
+tenía. Cada reintento rehace solo las zonas implicadas en el fallo, y `gates.max_task_minutes` pone un tope de tiempo
+activo a la tarea (ADR 0024).
+
+Cada tarea tiene un id corto, `<n>-<título>` (`14-crear-contrasena`), y basta el número para cualquier comando:
+`orq run 14` (ADR 0023).
 
 ## Instalación
 
@@ -39,6 +46,8 @@ incluye perfiles, `orq.db`, checkpoints, worktrees, logs de los agentes y ADR po
 
 .\orq.cmd task new --project mi-proyecto --mode verify --title "Analizar login" --requirement "..."
 .\orq.cmd run <tarea>
+.\orq.cmd task report <tarea>              # evidencia de cierre: comandos, ids trazados, qué quedó hecho
+.\orq.cmd lessons list --project mi-proyecto   # lecciones que aprendieron los agentes (add "..." / clear)
 
 # supervised: la tarea se detiene en cada gate
 .\orq.cmd gate show <tarea>
@@ -84,10 +93,13 @@ desactiva en el init, con `tui --autostart off`, `--no-tui` o `ORQ_NO_TUI=1`.
 2. **Arquitectura**: monolito, microservicios, microfrontends, fullstack, monorepo, librería, cli, móvil, escritorio,
    datos-ml, infraestructura, scripts, documentación, nuevo u otro. Se le añaden notas libres, como "hexagonal + CQRS".
 3. **Lenguajes y componentes**: detectados por manifiesto (npm/pnpm/yarn/bun, Python, Gradle, Maven, Go, Rust, .NET,
-   PHP, Ruby, Dart/Flutter, Swift, CMake, Terraform) con sus comandos build, test y lint. Se pueden editar, y en
-   proyectos nuevos se pueden agregar componentes a mano. Los componentes con su propio `.git` se marcan como repos.
+   PHP, Ruby, Dart/Flutter, Swift, CMake, Terraform) con sus comandos build, test, lint, e2e y audit, más `setup` (lo
+   que levanta la BD o los servicios antes de las pruebas). Se pueden editar, y en proyectos nuevos se pueden agregar
+   componentes a mano. Los componentes con su propio `.git` se marcan como repos.
 4. **Archivos de convenciones** para los agentes (AGENTS.md, CLAUDE.md, README...).
-5. **Corpus Lucene** (opcional): specs y fuente de verdad escrita.
+5. **Corpus Lucene** (opcional): specs y fuente de verdad escrita. Con eso propone los **prefijos de ids** de la spec a
+   trazar, y cuáles son criterios que exigen prueba. Después pregunta lo de **calidad** que aplica al proyecto:
+   idioma y tamaños si hay interfaz, backend real si hay backend, y qué comandos solo avisan.
 6. **Permisos**: perfil estricto, equilibrado o autónomo, más rutas de escritura, protegidas y secretas, comandos
    permitidos, red y modos permitidos.
 7. **Modelos**: motor (`claude`, o `fake` para ensayos sin costo) y preset por rol. Por omisión `opusplan`: Opus
@@ -116,6 +128,16 @@ Ver `docs/adr/` (ADR propios del orquestador). En resumen:
 - Git solo lo ejecuta el orquestador. Se commitea exactamente lo revisado; los artefactos de build y pruebas se ignoran.
 - Los ADR pertenecen solo al orquestador: no se leen ni se escriben ADR dentro de los proyectos.
 - Lucene indexa docs declarados (ADR 0017); Graphify indexa el mapa de código bajo `ORQ_HOME` (ADR 0018).
+- Si el proyecto numera sus specs, el plan traza cada id del requerimiento con cómo se cumple. Los prefijos son los de
+  cada proyecto: el `init` los propone a partir del corpus y no hay ninguno fijo. Un criterio de aceptación
+  necesita una prueba que lo cite, y el orquestador lo comprueba. Al cerrar queda una evidencia que separa lo
+  comprobado [V] de lo que juzgó un agente [S] (`orq task report`, ADR 0019).
+- `[quality]` en el perfil fija lo que se exige a los agentes según el tipo de proyecto: e2e contra el backend real (si
+  hay backend), tamaños de pantalla e idioma (si hay interfaz) y qué comandos son consultivos. Los valores por omisión
+  son neutros (ADR 0020).
+- Los agentes se pasan el relevo: cada escritor recibe el contexto del explorador y lo que hicieron, verificaron y no
+  pudieron los anteriores. Si un reintento repite el mismo fallo, se corta. Lo que el revisor rechaza queda como
+  lección del proyecto para las siguientes tareas (`orq lessons`, ADR 0021).
 
 ## Pruebas
 

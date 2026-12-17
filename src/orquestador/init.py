@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import os
+import posixpath
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Protocol
 
 from rich.console import Console
@@ -17,8 +19,11 @@ from .errors import OrqError
 from .jira import JiraClient
 from .permissions import PROFILE_HELP, defaults
 from . import code_graph
-from .profile import (ARCHITECTURES, MODE_HELP, MODEL_PRESET_HELP, MODEL_PRESETS, MODES, PERMISSION_PROFILES, CodeGraph,
-                      Commands, Component, Jira, Models, Permissions, ProjectProfile, Workspace, save, slugify)
+from . import trace as tr
+from .owners import needs_ux
+from .profile import (ARCHITECTURES, CHECK_KINDS, MODE_HELP, MODEL_PRESET_HELP, MODEL_PRESETS, MODES,
+                      PERMISSION_PROFILES, CodeGraph, Commands, Component, Jira, Models, Permissions, ProjectProfile,
+                      Quality, Traceability, Workspace, save, slugify)
 from .tui import save_settings, settings
 
 
@@ -77,10 +82,11 @@ def show_detection(console: Console, det: Detection) -> None:
     console.print(f"Arquitectura sugerida: [bold]{det.architecture}[/] — {'; '.join(det.reasons) or 'sin señales'}")
     console.print("Lenguajes: " + (", ".join(f"{k} ({v})" for k, v in det.language_files.items()) or "ninguno"))
     if det.components:
-        t = Table("Componente", "Ruta", "Tipo", "Lenguajes", "Frameworks", "build", "test", "lint")
+        t = Table("Componente", "Ruta", "Tipo", "Lenguajes", "Frameworks", "build", "test", "lint", "e2e", "audit")
         for c in det.components:
             t.add_row(c.name, c.path, c.kind, ", ".join(c.languages), ", ".join(c.frameworks),
-                      c.commands.build or "-", c.commands.test or "-", c.commands.lint or "-")
+                      c.commands.build or "-", c.commands.test or "-", c.commands.lint or "-",
+                      c.commands.e2e or "-", c.commands.audit or "-")
         console.print(t)
     if det.infra:
         console.print("Infraestructura: " + ", ".join(det.infra[:12]))
@@ -91,11 +97,20 @@ def show_detection(console: Console, det: Detection) -> None:
 def _edit_component(ask: Asker, c: Component) -> Component:
     kind = ask.text(f"  Tipo de {c.name}", c.kind)
     langs = _csv(ask.text(f"  Lenguajes de {c.name}", ", ".join(c.languages)))
-    cmds = Commands(build=ask.text(f"  Comando build de {c.name} (vacío = ninguno)", c.commands.build or "") or None,
-                    test=ask.text(f"  Comando test de {c.name} (vacío = ninguno)", c.commands.test or "") or None,
-                    lint=ask.text(f"  Comando lint de {c.name} (vacío = ninguno)", c.commands.lint or "") or None,
-                    run=c.commands.run)
-    return c.model_copy(update={"kind": kind, "languages": langs, "commands": cmds})
+    return c.model_copy(update={"kind": kind, "languages": langs, "commands": _ask_commands(ask, c.name, c.commands)})
+
+
+def _ask_commands(ask: Asker, name: str, cur: Commands) -> Commands:
+    def q(kind: str, help_: str) -> str | None:
+        return ask.text(f"  Comando {kind} de {name} ({help_})", getattr(cur, kind) or "") or None
+
+    return Commands(build=q("build", "vacío = ninguno"), test=q("test", "vacío = ninguno"),
+                    lint=q("lint", "vacío = ninguno"),
+                    e2e=q("e2e", "extremo a extremo contra el backend real; vacío = ninguno"),
+                    audit=q("audit", "dependencias vulnerables; consultivo; vacío = ninguno"),
+                    setup=q("setup", "levanta BD o servicios antes de las pruebas, p. ej. docker compose up -d; "
+                                     "vacío = ninguno"),
+                    run=cur.run)
 
 
 def _new_components(ask: Asker, languages: list[str]) -> list[Component]:
@@ -106,9 +121,59 @@ def _new_components(ask: Asker, languages: list[str]) -> list[Component]:
             name=name, path=ask.text("  Ruta relativa", name), kind=ask.text("  Tipo (frontend, backend, cli, ...)", "otro"),
             languages=_csv(ask.text("  Lenguajes", ", ".join(languages[:1]))),
             frameworks=_csv(ask.text("  Frameworks (separados por coma)", "")),
-            commands=Commands(build=ask.text("  Comando build", "") or None, test=ask.text("  Comando test", "") or None,
-                              lint=ask.text("  Comando lint", "") or None)))
+            commands=_ask_commands(ask, name, Commands())))
     return out
+
+
+WEB_UI = {"angular", "react", "nextjs", "vue", "nuxt", "svelte", "sveltekit", "astro", "solid"}
+BACKEND_KINDS = ("backend", "api", "servicio")
+
+
+def _compose_setup(ask: Asker, det: Detection, components: list[Component]) -> list[Component]:
+    """Si hay docker compose y nadie declaró `setup`, ofrece levantarlo antes de las pruebas (en el primer componente)."""
+    compose = next((f for f in det.infra if f.rsplit("/", 1)[-1].startswith(("docker-compose", "compose."))), None)
+    if not compose or not components or any(c.commands.setup for c in components):
+        return components
+    target = next((c for c in components if c.path == "."), components[0])
+    rel = posixpath.relpath(compose, target.path if target.path != "." else ".")
+    cmd = f"docker compose -f {rel} up -d --wait"
+    if not ask.confirm(f"Hay {compose}. ¿Levantarlo antes de las pruebas con `{cmd}`?", False):
+        return components
+    return [c.model_copy(update={"commands": c.commands.model_copy(update={"setup": cmd})}) if c is target else c
+            for c in components]
+
+
+def _ask_trace(ask: Asker, console: Console, root: Path, corpus: list[str]) -> Traceability:
+    console.rule("[bold]Trazabilidad de specs")
+    detected = tr.detect_prefixes(tr.corpus_texts(root, corpus)) if corpus else []
+    console.print("Los ids que use la spec del proyecto (p. ej. REQ-12, US-4, AC-3) se trazan del requerimiento al plan, "
+                  "las pruebas y la evidencia. " + (f"Detectados en el corpus: {', '.join(detected)}." if detected
+                                                    else "No se detectaron ids en el corpus."))
+    prefixes = _csv(ask.text("Prefijos de ids de spec a trazar (vacío = no trazar)", ", ".join(detected)))
+    if not prefixes:
+        return Traceability(enabled=False)
+    tests = _csv(ask.text("¿Cuáles son criterios de aceptación y exigen una prueba que los cite? (vacío = ninguno)",
+                          ", ".join(tr.acceptance_prefixes(prefixes))))
+    return Traceability(prefixes=prefixes, test_prefixes=[t for t in tests if t.upper() in {p.upper() for p in prefixes}])
+
+
+def _ask_quality(ask: Asker, console: Console, architecture: str, components: list[Component]) -> Quality:
+    """Solo pregunta lo que aplica al tipo de proyecto: interfaz, backend o ninguno de los dos."""
+    ui = needs_ux(SimpleNamespace(architecture=architecture, components=components))
+    backend = any(c.kind in BACKEND_KINDS for c in components) or architecture in ("microservicios", "fullstack")
+    web = any(set(c.frameworks) & WEB_UI for c in components)
+    console.rule("[bold]Calidad")
+    q: dict = {}
+    if ui:
+        q["ui_language"] = ask.text("Idioma de los textos de la interfaz (vacío = el que ya usa el proyecto)", "")
+        sizes = ask.text("Anchos de pantalla (px) que recorre el e2e, separados por coma (vacío = los que el producto "
+                         "soporte)", "360, 768, 1440" if web else "")
+        q["viewports"] = [int(x) for x in _csv(sizes)]
+    if backend and (ui or any(c.commands.e2e for c in components)):
+        q["real_backend_e2e"] = ask.confirm("¿Las e2e corren contra el backend real (sin simular la API propia)?", True)
+    adv = _csv(ask.text(f"Comandos que solo avisan sin bloquear ({', '.join(CHECK_KINDS)})", "audit"))
+    q["advisory_checks"] = [a for a in adv if a in CHECK_KINDS]
+    return Quality(**q)
 
 
 def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> ProjectProfile:
@@ -141,10 +206,13 @@ def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> P
             continue
         components.append(_edit_component(ask, c) if ask.confirm(f"¿Ajustar tipo/lenguajes/comandos de {c.name}?", False) else c)
     components += _new_components(ask, languages)
+    components = _compose_setup(ask, det, components)
     for c in components:
         languages += [lang for lang in c.languages if lang not in languages]
     conventions = _csv(ask.text("Archivos de convenciones para los agentes", ", ".join(det.conventions)))
     corpus = _csv(ask.text("Documentos a indexar con Lucene (specs, requerimientos, fuente de verdad; rutas relativas)", ""))
+    trace = _ask_trace(ask, console, root, corpus)
+    quality = _ask_quality(ask, console, architecture, components)
 
     console.rule("[bold]Permisos y modos")
     for k, v in MODE_HELP.items():
@@ -180,7 +248,12 @@ def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> P
                  ask.text("Modelo del revisor", "sonnet"))
     else:
         roles = MODEL_PRESETS[preset]
-    models = Models(runner=runner, planner=roles[0], implementer=roles[1], reviewer=roles[2])  # type: ignore[arg-type]
+    timeout_s = int(ask.text("Tope por llamada de agente, en segundos (si se pasa, continúa una vez sobre lo que hizo)",
+                             "1200"))
+    models = Models(runner=runner, planner=roles[0], implementer=roles[1], reviewer=roles[2],  # type: ignore[arg-type]
+                    timeout_s=timeout_s)
+    gates = gates.model_copy(update={"max_task_minutes": int(ask.text(
+        "Minutos de trabajo activo por tarea antes de dejar de reintentar (0 = sin tope)", "0"))})
 
     workspace, perms = _ask_git(ask, console, det, root, components, perms)
     jira = _ask_jira(ask, console, slug)
@@ -190,7 +263,7 @@ def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> P
     profile = ProjectProfile(name=name, slug=slug, root=str(root), description=description, architecture=architecture,
                              architecture_notes=notes, languages=languages, components=components,
                              conventions=conventions, corpus=corpus, permissions=perms, models=models, gates=gates,
-                             workspace=workspace, jira=jira, code_graph=cg)
+                             workspace=workspace, jira=jira, code_graph=cg, trace=trace, quality=quality)
     path = save(profile)
     db = Db()
     try:
