@@ -1,7 +1,11 @@
 """ADR 0017: Lucene indexa solo los documentos declarados y esos trozos llegan al agente."""
+import subprocess
+
 import pytest
 from pydantic import ValidationError
 
+from orquestador import lucene_index, paths
+from orquestador.errors import OrqError
 from orquestador.graph import start
 from orquestador.lucene_index import documents, search, sync
 from orquestador.profile import ProjectProfile, save
@@ -53,3 +57,91 @@ def test_declared_spec_reaches_the_explorer(ctx_factory, repo):
     explorer = next(call for call in ctx.runner.calls if call.role == "explorer")
     assert "docs/spec.md" in explorer.prompt and "HEX-77" in explorer.prompt
     assert "app.py" not in explorer.prompt
+
+
+# java_ready / prepare / _classpath / _java without a real JDK: the PATH and javac are faked.
+
+def _fake_path(monkeypatch, *present):
+    monkeypatch.setattr(lucene_index.shutil, "which",
+                        lambda name: f"C:/jdk/bin/{name}.exe" if name in present else None)
+
+
+@pytest.fixture
+def lucene_tools(tmp_path, monkeypatch):
+    """A fake tools/lucene tree: jars already downloaded, OrqLucene.java present, nothing compiled."""
+    monkeypatch.setattr(paths, "REPO_ROOT", tmp_path)
+    tools = tmp_path / "tools" / "lucene"
+    lib = tools / "lib"
+    lib.mkdir(parents=True)
+    for name in lucene_index.JARS:
+        (lib / f"{name}-{lucene_index.LUCENE}.jar").write_bytes(b"")
+    (tools / "OrqLucene.java").write_text("class OrqLucene {}\n", encoding="utf-8")
+    return tools
+
+
+@pytest.mark.parametrize("present, why", [
+    ((), "falta java y javac (JDK 21)"),
+    (("java",), "falta javac (JDK 21)"),
+    (("javac",), "falta java (JDK 21)"),
+])
+def test_java_ready_names_what_is_missing(monkeypatch, present, why):
+    _fake_path(monkeypatch, *present)
+    assert lucene_index.java_ready() == (False, why)
+
+
+def test_java_ready_with_jdk(monkeypatch):
+    _fake_path(monkeypatch, "java", "javac")
+    assert lucene_index.java_ready() == (True, "JDK listo")
+
+
+def test_java_ready_accepts_a_jdk_newer_than_21(monkeypatch):
+    # _classpath compiles with --release 21, so JDK 22+ works; a future version check must not reject it.
+    _fake_path(monkeypatch, "java", "javac")
+    monkeypatch.setattr(lucene_index.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(
+        argv, 0, stdout="javac 25.0.3\n", stderr='openjdk version "25.0.3" 2026-04-21 LTS\n'))
+    ok, _ = lucene_index.java_ready()
+    assert ok is True
+
+
+def test_prepare_without_jdk_raises_before_compiling(monkeypatch):
+    _fake_path(monkeypatch)
+    monkeypatch.setattr(lucene_index, "_classpath", lambda: pytest.fail("_classpath must not run without a JDK"))
+    with pytest.raises(OrqError, match="Sin JDK el índice Lucene no arranca"):
+        lucene_index.prepare()
+
+
+def test_classpath_without_javac_raises(monkeypatch, lucene_tools):
+    _fake_path(monkeypatch, "java")
+    with pytest.raises(OrqError, match=r"hace falta un JDK \(javac\)"):
+        lucene_index._classpath()
+
+
+def test_classpath_compiles_with_release_21(monkeypatch, lucene_tools):
+    _fake_path(monkeypatch, "java", "javac")
+    seen = []
+
+    def fake_run(argv, **kw):
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(lucene_index.subprocess, "run", fake_run)
+    cp = lucene_index._classpath()
+    argv = seen[0]
+    assert argv[0].endswith("javac.exe") and argv[argv.index("--release") + 1] == "21"
+    assert str(lucene_tools / "classes") in cp.split(lucene_index.os.pathsep)
+
+
+def test_classpath_reports_compiler_error_from_old_jdk(monkeypatch, lucene_tools):
+    # Today a JDK older than 21 passes java_ready and only fails here, at compile time.
+    _fake_path(monkeypatch, "java", "javac")
+    monkeypatch.setattr(lucene_index.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(
+        argv, 2, stdout="", stderr="error: release version 21 not supported\n"))
+    with pytest.raises(OrqError, match="no compiló OrqLucene: error: release version 21 not supported"):
+        lucene_index._classpath()
+
+
+def test_java_without_java_raises(monkeypatch):
+    _fake_path(monkeypatch, "javac")
+    monkeypatch.setattr(lucene_index, "_classpath", lambda: pytest.fail("_classpath must not run without java"))
+    with pytest.raises(OrqError, match="hace falta Java"):
+        lucene_index._java("search", "idx", "query.txt", "5")
