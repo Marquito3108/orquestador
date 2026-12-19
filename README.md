@@ -15,8 +15,9 @@ No hay tope de archivos por tarea: los cambios grandes se revisan por partes (AD
 El trabajo se reparte entre agentes. El explorador lee el proyecto, el planificador (Opus) arma el plan y, si hay interfaz,
 un validador de UX lo juzga. Tras aprobarlo, escriben por separado el implementador (código), el tester (pruebas), el de
 e2e y devops (infraestructura): cada uno solo en los archivos de su zona, y el orquestador corre build, test y lint. El
-revisor juzga el diff. Antes de dejar una nota abierta en el backlog, el PO consulta la solicitud y el índice de
-specs: si la fuente ya la responde o no la respalda, la cierra. No decide si la tarea sigue. En `verify` el flujo termina en el plan; en `supervised` una persona aprueba cada gate; en `full`
+revisor juzga el diff. Antes de dejar una nota abierta en el backlog, el PO consulta la solicitud y la fuente de
+verdad: busca en el índice Lucene por la nota (no por el requerimiento entero) y, si el trozo no alcanza, lee el
+documento declarado. Si la fuente ya la responde o no la respalda, la cierra. No decide si la tarea sigue. En `verify` el flujo termina en el plan; en `supervised` una persona aprueba cada gate; en `full`
 el orquestador sigue y solo se detiene en lo crítico. Si un agente se pasa de tiempo, la tarea queda en `failed` y el mismo `orq run` reintenta ese paso sobre la rama que ya tenía. Si se agotan los reintentos, queda en `deferred` con el trabajo sin commitear; el mismo `orq run` la reabre en ese worktree y vuelve a implementar. Una derivada es una tarea con los mismos estados. `orq signals` y `orq task status` dicen cuándo entra en curso y cuándo termina (`done`, `failed`, `deferred`, `waiting_gate`, `aborted`).
 
 ## Instalación

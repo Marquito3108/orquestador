@@ -2,14 +2,17 @@
 
 El registro de tareas sigue en `orq.db`. Aquí solo entran specs, requerimientos y la fuente de verdad
 escrita: texto, nunca código. El índice es uno por proyecto (`<ORQ_HOME>/index/<proyecto>`), no uno por worktree.
+Los documentos largos se parten en trozos para no cortar la spec (ADR 0022).
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 
 from . import paths
@@ -20,15 +23,24 @@ from .profile import ProjectProfile
 LUCENE = "10.2.2"
 JARS = ("lucene-core", "lucene-analysis-common", "lucene-queryparser", "lucene-queries", "lucene-sandbox")
 TEXT = {".md", ".markdown", ".txt", ".rst", ".adoc", ".asciidoc"}
-MAX_CHARS = 200_000
+INDEX_VERSION = "2"          # súbelo si cambia el troceo o el esquema: el stamp reconstruye el índice
+CHUNK_CHARS = 12_000
+CHUNK_OVERLAP = 600
+MAX_FILE_CHARS = 2_000_000
 MARKER = "## Fuente declarada"
 _HITS: dict[tuple, str] = {}
+_IDS = re.compile(
+    r"\b(?:INV-RN-\d+(?:\.\d+)?|INV-[FP]-?\d+|INV-\d+|CT-\d+[a-z]?|RN-\d+(?:\.\d+)?|"
+    r"R\d{2}|Q-\d+|EQ-\d+|PM-\d+|DJ-\d+|DB-\d+|DP-\d+|ROL-\d+|B-H\d+-\d+)\b",
+    re.I,
+)
 
 
 def documents(profile: ProjectProfile) -> list[tuple[str, Path]]:
-    """Rutas relativas de texto bajo `corpus`. Omite código, secretos y lo que no existe."""
+    """Rutas relativas de texto bajo `corpus`. Omite código, secretos, exclusiones y lo que no existe."""
     root = profile.root_path.resolve()
     found: list[tuple[str, Path]] = []
+    exclude = list(profile.corpus_exclude)
     for raw in profile.corpus:
         base = (root / raw).resolve()
         if not base.is_relative_to(root):
@@ -37,6 +49,8 @@ def documents(profile: ProjectProfile) -> list[tuple[str, Path]]:
         for path in candidates:
             rel = path.relative_to(root).as_posix()
             if path.suffix.lower() not in TEXT or matches(rel, profile.permissions.secret_paths):
+                continue
+            if exclude and matches(rel, exclude):
                 continue
             found.append((rel, path))
     return list(dict.fromkeys(found))
@@ -56,9 +70,12 @@ def search(profile: ProjectProfile, query: str, limit: int = 5) -> list[dict]:
     if not docs or not query.strip():
         return []
     idx = _ensure(profile, docs)
-    query_file = paths.index_dir(profile.slug) / "query.txt"
+    query_file = paths.index_dir(profile.slug) / f"query-{uuid.uuid4().hex}.txt"
     query_file.write_text(query, encoding="utf-8")
-    raw = _java("search", str(idx), str(query_file), str(limit))
+    try:
+        raw = _java("search", str(idx), str(query_file), str(limit))
+    finally:
+        query_file.unlink(missing_ok=True)
     try:
         hits = json.loads(raw)
     except json.JSONDecodeError as e:
@@ -80,6 +97,17 @@ def excerpts(profile: ProjectProfile, query: str, limit: int = 5) -> str:
     return MARKER + " (índice Lucene; la consulta no devolvió trozos)"
 
 
+def source_query(title: str, detail: str = "", requirement: str = "") -> str:
+    """Consulta corta para el PO: identificadores de la nota y su título. El requerimiento entero diluye el ranking."""
+    ids = list(dict.fromkeys(_IDS.findall(f"{title} {detail}")))
+    if not ids:
+        ids = list(dict.fromkeys(_IDS.findall(requirement)))[:8]
+    parts = ids + [title.strip()]
+    if detail.strip():
+        parts.append(detail.strip()[:400])
+    return " ".join(p for p in parts if p)
+
+
 def attach(profile: ProjectProfile, requirement: str, prompt: str) -> str:
     """Pega al prompt los trozos del índice que hablan del requerimiento. Sin corpus, no arranca la JVM."""
     if MARKER in prompt or not profile.corpus:
@@ -91,7 +119,7 @@ def attach(profile: ProjectProfile, requirement: str, prompt: str) -> str:
     if key not in _HITS:
         if len(_HITS) > 32:
             _HITS.clear()
-        hits = search(profile, requirement)
+        hits = search(profile, source_query(requirement[:400], "", requirement) or requirement)
         _HITS[key] = _format(hits)
     if not _HITS[key]:
         return prompt
@@ -107,8 +135,22 @@ def _format(hits: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _chunks(text: str) -> list[str]:
+    text = text[:MAX_FILE_CHARS]
+    if len(text) <= CHUNK_CHARS:
+        return [text]
+    out, i = [], 0
+    while i < len(text):
+        out.append(text[i:i + CHUNK_CHARS])
+        if i + CHUNK_CHARS >= len(text):
+            break
+        i += CHUNK_CHARS - CHUNK_OVERLAP
+    return out
+
+
 def _stamp(docs: list[tuple[str, Path]]) -> str:
     h = hashlib.sha256()
+    h.update(INDEX_VERSION.encode())
     for rel, path in docs:
         stat = path.stat()
         h.update(f"{rel}\0{stat.st_mtime_ns}\0{stat.st_size}\n".encode())
@@ -129,11 +171,12 @@ def _ensure(profile: ProjectProfile, docs: list[tuple[str, Path]]) -> Path:
         shutil.rmtree(bodies)
     lines = []
     for rel, path in docs:
-        text = path.read_text(encoding="utf-8", errors="replace")[:MAX_CHARS]
-        body = bodies / rel
-        body.parent.mkdir(parents=True, exist_ok=True)
-        body.write_text(text, encoding="utf-8")
-        lines.append(f"{rel}\t{body}")
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for n, chunk in enumerate(_chunks(text)):
+            body = bodies / f"{rel}.{n}"
+            body.parent.mkdir(parents=True, exist_ok=True)
+            body.write_text(chunk, encoding="utf-8")
+            lines.append(f"{rel}\t{body}")
     manifest = dest / "manifest.txt"
     manifest.write_text("\n".join(lines), encoding="utf-8")
     _java("index", str(idx), str(manifest))

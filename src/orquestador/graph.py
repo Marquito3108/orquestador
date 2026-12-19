@@ -8,8 +8,8 @@
                `orq run` la reabre en el mismo worktree. Solo se detiene
                en casos CRÍTICOS (plan de riesgo alto, rutas protegidas/secretas, violación de permisos).
 
-Antes de dejar una nota abierta, el PO consulta la solicitud y el índice de la fuente de verdad. Si ya la responden,
-o no tienen respaldo en lo declarado, la nota se cierra. Un crítico, un aplazamiento o un fallo queda abierto. El PO
+Antes de dejar una nota abierta, el PO consulta la solicitud y la fuente de verdad (índice Lucene y, si el trozo
+no alcanza, el documento declarado). Si ya la responden, o no tienen respaldo en lo declarado, la nota se cierra. Un crítico, un aplazamiento o un fallo queda abierto. El PO
 no decide si la tarea sigue. Un seguimiento de `full` solo se vuelve tarea si trae archivos, no está ya hecho
 ni duplicado, y el PO lo deja vigente. Al terminar, la derivada avisa su estado (`orq signals`).
 

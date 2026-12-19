@@ -69,7 +69,7 @@ public final class OrqLucene {
             return;
         }
         var analyzer = new StandardAnalyzer();
-        Query query = new QueryParser("body", analyzer).parse(QueryParser.escape(clip(queryText, 2000)));
+        Query query = new QueryParser("body", analyzer).parse(QueryParser.escape(clip(queryText, 1500)));
         try (var reader = DirectoryReader.open(FSDirectory.open(dir))) {
             var searcher = new IndexSearcher(reader);
             TopDocs top = searcher.search(query, Math.max(limit, 1));
@@ -88,21 +88,30 @@ public final class OrqLucene {
             return "";
         }
         String lower = body.toLowerCase(Locale.ROOT);
-        int at = -1;
-        for (String term : query.toLowerCase(Locale.ROOT).split("\\W+")) {
-            if (term.length() < 3) {
-                continue;
+        String[] terms = query.toLowerCase(Locale.ROOT).split("\\W+");
+        int width = 900;
+        int best = 0;
+        int bestScore = -1;
+        for (int i = 0; i < lower.length(); i += 60) {
+            int end = Math.min(lower.length(), i + width);
+            String window = lower.substring(i, end);
+            int score = 0;
+            for (String term : terms) {
+                if (term.length() < 3 || !window.contains(term)) {
+                    continue;
+                }
+                score += term.length() >= 5 || term.chars().anyMatch(Character::isDigit) ? 4 : 1;
             }
-            at = lower.indexOf(term);
-            if (at >= 0) {
+            if (score > bestScore) {
+                bestScore = score;
+                best = i;
+            }
+            if (end == lower.length()) {
                 break;
             }
         }
-        if (at < 0) {
-            at = 0;
-        }
-        int start = Math.max(0, at - 80);
-        int end = Math.min(body.length(), start + 400);
+        int start = Math.max(0, best - 40);
+        int end = Math.min(body.length(), start + width);
         return body.substring(start, end).replace('\n', ' ').replace('\r', ' ');
     }
 

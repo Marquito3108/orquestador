@@ -37,10 +37,11 @@ def test_po_closes_a_question_the_spec_already_answers(ctx_factory, repo):
     assert "implementer" in [c.role for c in ctx.runner.calls]
     call = po.calls[0]
     assert call.model == "sonnet" and "PRODUCT OWNER" in call.system
-    assert "Read" in call.grant.tools and "Edit" not in call.grant.tools
+    assert "Read" in call.grant.tools and "Grep" in call.grant.tools and "Edit" not in call.grant.tools
     assert "implementar el listado de fechas" in call.prompt
     assert "¿Qué formato de fechas?" in call.prompt
     assert "docs/spec.md" in call.prompt and "FECHA-ISO" in call.prompt
+    assert "aunque la solicitud de esta tarea no la repita" in call.system
     assert ctx.db.backlog("demo") == []
     closed = ctx.db.backlog("demo", status=None)
     assert closed[0]["status"] == "resolved" and "resuelta" in closed[0]["resolution"]

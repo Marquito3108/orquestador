@@ -227,6 +227,7 @@ class ProjectProfile(_Model):
     components: list[Component] = []
     conventions: list[str] = []  # archivos de reglas del proyecto que se dan a los agentes (AGENTS.md, CLAUDE.md...)
     corpus: list[str] = []  # specs, requerimientos y fuente de verdad escrita que Lucene indexa (ADR 0017)
+    corpus_exclude: list[str] = []  # globs dentro del corpus que no se indexan (p. ej. entrada desactualizada)
     permissions: Permissions = Permissions()
     models: Models = Models()
     gates: Gates = Gates()
@@ -252,6 +253,19 @@ class ProjectProfile(_Model):
             if p.startswith("/") or re.match(r"^[A-Za-z]:", p) or ".." in p.split("/"):
                 raise ValueError(f"la ruta del corpus debe ser relativa y sin '..': {p!r}")
             out.append(p.rstrip("/") or ".")
+        return list(dict.fromkeys(out))
+
+    @field_validator("corpus_exclude")
+    @classmethod
+    def _corpus_exclude(cls, v: list[str]) -> list[str]:
+        out = []
+        for raw in v:
+            p = raw.replace("\\", "/").strip()
+            if not p:
+                continue
+            if p.startswith("/") or re.match(r"^[A-Za-z]:", p) or ".." in p.split("/"):
+                raise ValueError(f"la exclusión del corpus debe ser relativa y sin '..': {p!r}")
+            out.append(p)
         return list(dict.fromkeys(out))
 
     @field_validator("architecture")

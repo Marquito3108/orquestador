@@ -256,7 +256,8 @@ def _show_profile(p: prof.ProjectProfile) -> None:
     console.print(f"Espacio: {p.workspace.isolation} (base {p.workspace.base_branch or 'rama actual'}) · {push}")
     j = p.jira
     console.print(f"Jira: {f'{j.host} ({j.write}), auto: etiqueta {j.auto_label!r} en modo {j.auto_mode}' if j.enabled else 'no'}")
-    console.print("Índice Lucene: " + (", ".join(p.corpus) or "sin documentos declarados"))
+    console.print("Índice Lucene: " + (", ".join(p.corpus) or "sin documentos declarados")
+                  + (f" · excluye {', '.join(p.corpus_exclude)}" if p.corpus_exclude else ""))
     cg = p.code_graph
     if cg.enabled:
         console.print(f"Mapa de código: sí (excluir pruebas: {'sí' if cg.exclude_tests else 'no'}"
