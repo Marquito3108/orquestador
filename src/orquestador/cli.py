@@ -104,6 +104,8 @@ def parser() -> argparse.ArgumentParser:
     ga.add_argument("task_id")
     ga.add_argument("hash", help="primeros 8+ caracteres del hash mostrado")
     ga.add_argument("--feedback", default="")
+    ga.add_argument("--accept-adr", action="append", default=[],
+                    help="GATE-CIERRE: ADR del proyecto que esta aprobación deja aceptado")
     gr = gsub.add_parser("reject")
     gr.add_argument("task_id")
     gr.add_argument("--reason", default="rechazado por la persona")
@@ -230,6 +232,10 @@ def _print_gate(gate: dict) -> None:
         console.print(f"  Revisión: {gate['review'].get('summary', '')}")
     if gate.get("changed"):
         console.print("  Cambios: " + ", ".join(gate["changed"]))
+    if gate.get("gate") == "CIERRE" and gate.get("merge"):
+        console.print("  Al aprobar se fusiona orq/<tarea> a la rama base con --no-ff.")
+    for adr in gate.get("adrs") or []:
+        console.print(f"  ADR pendiente: {adr}")
     if gate.get("reason"):
         console.print(f"  Motivo: {gate['reason']}")
     if gate.get("feedback"):
@@ -431,7 +437,8 @@ def _gate(args, db: Db) -> int:
         return 0
     by = getpass.getuser()
     if args.gcmd == "approve":
-        decision = {"decision": "approve", "hash": args.hash, "by": by, "feedback": args.feedback}
+        decision = {"decision": "approve", "hash": args.hash, "by": by, "feedback": args.feedback,
+                    "accept_adr": args.accept_adr}
     elif args.gcmd == "revise":
         decision = {"decision": "revise", "hash": args.hash, "by": by, "feedback": args.feedback}
     elif args.gcmd == "edit":

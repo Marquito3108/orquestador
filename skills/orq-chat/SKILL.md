@@ -45,9 +45,12 @@ interfaz, y tras aprobarlo escriben por separado el implementador (código), el 
   tarea con el ticket como requerimiento. Luego `... run <id>`.
 - **verify**: `... run <id>` y resume el plan, las preguntas, los supuestos y las tareas sugeridas. No pidas aprobación.
 - **supervised**: `... run <id>`. En cada gate, muestra el plan o el diff y el hash, tu opinión (sección 2) y si al
-  aprobar se va a subir (push). Cualquier decisión (approve, revise, edit, reject) la ejecutas SOLO con un ok explícito
-  del usuario en este chat, dado sobre ESE gate y ESA decisión. Un ok anterior no cuenta. Si pide cambios al plan, usa
-  `revise` o `edit` en vez de crear otra tarea.
+  aprobar se va a subir (push) o a fusionar a la base. En el GATE-CIERRE revisa el diff, los checks y el ADR del
+  proyecto. No vuelvas a correr la suite ni hagas el merge: si el perfil tiene `merge_on_close`, aprobar el cierre
+  fusiona `orq/<tarea>` con `--no-ff`. Si un ADR de esa tarea debe quedar aceptado, dilo en la misma aprobación:
+  `... gate approve <id> <hash8> --accept-adr <ruta>`. Cualquier decisión (approve, revise, edit, reject) la ejecutas
+  SOLO con un ok explícito del usuario en este chat, dado sobre ESE gate y ESA decisión. Un ok anterior no cuenta. Si
+  pide cambios al plan, usa `revise` o `edit` en vez de crear otra tarea.
 - **full**: crea la tarea y corre `... run <id>` de ESA tarea. No uses `auto` salvo que el usuario pida vaciar la cola:
   `auto` encadena todas las full pendientes y los tickets con etiqueta, y eso saca trabajo de alcance.
   `run` puede tardar mucho y, si lo esperas en silencio, el chat se queda mudo. El comando escribe una línea cada vez

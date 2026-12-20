@@ -88,6 +88,7 @@ class TaskState(TypedDict, total=False):
     detail: str
     commit: str | None
     adr: str | None
+    accept_adr: list[str]
     spawned: list[str]
     cost_usd: float
 
@@ -395,17 +396,37 @@ def build(ctx: Ctx, checkpointer) -> Any:
         except OrqError as e:
             po.admit(ctx, state["task_id"], "decision", f"No se pudo actualizar {key} en Jira", str(e))
 
+    def _close_needs_person(state: TaskState) -> bool:
+        """full fusiona solo si el plan es de riesgo bajo. El resto espera la aprobación del cierre."""
+        if state["mode"] != "full":
+            return True
+        return bool(p.workspace.merge_on_close) and state.get("plan", {}).get("risk") != "low"
+
+    def _pending_close_adrs(state: TaskState) -> list[str]:
+        if not state.get("workdir"):
+            return []
+        return ws.pending_adrs(_wd(state), state.get("changed", []))
+
     def gate_close(state: TaskState) -> dict:
-        if state["mode"] == "full":
-            return {"detail": "GATE-CIERRE aprobado por el orquestador (full: comandos y revisión en verde)"}
+        if state["mode"] == "full" and not _close_needs_person(state):
+            return {"detail": "GATE-CIERRE aprobado por el orquestador (full: comandos y revisión en verde)",
+                    "accept_adr": []}
         decision = interrupt({"gate": "CIERRE", "hash": state["diff_hash"], "changed": state.get("changed", []),
-                              "push": _will_push(state["mode"]),
+                              "push": _will_push(state["mode"]), "merge": _will_merge(state),
+                              "adrs": _pending_close_adrs(state),
                               "checks": [{k: c[k] for k in ("component", "kind", "cmd", "ok")} for c in state.get("checks", [])],
                               "review": state["review"]})
         ok, why = _decision_ok(decision, state["diff_hash"])
         if not ok:
             return {"status": "rejected", "detail": f"GATE-CIERRE: {why}"}
-        return {"detail": f"GATE-CIERRE aprobado por {decision['by']}"}
+        wanted = decision.get("accept_adr") or []
+        if isinstance(wanted, str):
+            wanted = [wanted]
+        pending = set(_pending_close_adrs(state))
+        bad = [rel for rel in wanted if rel not in pending]
+        if bad:
+            raise OrqError("el cierre no puede aceptar un ADR que esta tarea no dejó pendiente: " + ", ".join(bad))
+        return {"detail": f"GATE-CIERRE aprobado por {decision['by']}", "accept_adr": list(wanted)}
 
     def finalize(state: TaskState) -> dict:
         tid, mode, pl = state["task_id"], state["mode"], state.get("plan", {})
@@ -426,12 +447,23 @@ def build(ctx: Ctx, checkpointer) -> Any:
         if clipped and mode == "full":
             po.admit(ctx, tid, "decision", f"Revisar a mano {len(clipped)} archivo(s) demasiado grandes",
                            "\n".join(clipped))
-        commits = (ws.commit(wd, f"{tid}: {state['title']}", state.get("changed", []))
+        changed = list(state.get("changed") or [])
+        accepted = ws.accept_adrs(wd, state.get("accept_adr") or [], changed) if wd.isolated else []
+        if accepted:
+            changed = list(dict.fromkeys([*changed, *accepted]))
+            upd["changed"] = changed
+        commits = (ws.commit(wd, f"{tid}: {state['title']}", changed)
                    if p.permissions.git != "none" and wd.isolated else [])
         upd["commits"] = commits
+        merged = []
+        if commits and _will_merge(state):
+            merged = ws.merge_close(p, wd, tid, state["title"])
+            upd["merged"] = merged
         if commits and _will_push(mode):
             upd["pushed"] = ws.push(wd, p.workspace.remote, commits)
             upd["detail"] = f"publicado en {p.workspace.remote}: {', '.join(upd['pushed'])}"
+        elif merged:
+            upd["detail"] = "fusionado en " + ", ".join(merged)
         elif wd.isolated:
             upd["detail"] = (f"cambio en la(s) rama(s) local(es) {', '.join(wd.branches)}" if commits
                              else "sin cambios que confirmar")
@@ -444,6 +476,9 @@ def build(ctx: Ctx, checkpointer) -> Any:
     def _will_push(mode: str) -> bool:
         return (p.permissions.git == "push_branch" and mode in p.permissions.push_modes and bool(p.workspace.remote)
                 and p.workspace.isolation != "in_place")
+
+    def _will_merge(state: TaskState) -> bool:
+        return bool(p.workspace.merge_on_close) and p.workspace.isolation != "in_place" and state.get("mode") != "verify"
 
     def _followups(state: TaskState, followups: list[dict]) -> list[str]:
         spawned: list[str] = []
@@ -726,6 +761,15 @@ def resume(ctx: Ctx, task_id: str, decision: dict) -> dict:
         raise OrqError("`revise` necesita observaciones (--feedback)")
     if kind == "edit":
         decision = {**decision, "plan": prompts.normalize_plan(decision.get("plan"))}
+    if kind == "approve" and gate.get("gate") == "CIERRE":
+        wanted = decision.get("accept_adr") or []
+        if isinstance(wanted, str):
+            wanted = [wanted]
+        pending = set(gate.get("adrs") or [])
+        bad = [rel for rel in wanted if rel not in pending]
+        if bad:
+            raise OrqError("el cierre no puede aceptar un ADR que esta tarea no dejó pendiente: " + ", ".join(bad))
+        decision = {**decision, "accept_adr": list(wanted)}
     ctx.db.event(task_id, "decision", json.dumps({k: v for k, v in decision.items() if k not in ("feedback", "plan")},
                                                  ensure_ascii=False)
                  + (f" · observaciones: {decision['feedback']}" if decision.get("feedback") else ""))

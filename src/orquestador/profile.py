@@ -172,6 +172,7 @@ class Workspace(_Model):
     isolation: Literal["worktree", "multi_repo", "in_place"] = "worktree"
     base_branch: str | None = None  # None = la rama actual de cada repo
     remote: str | None = None
+    merge_on_close: bool = False  # tras el cierre, fusiona orq/<tarea> a la base con --no-ff
     # Artefactos que generan las pruebas/builds: nunca cuentan como cambio de la tarea ni entran al commit.
     ignore: list[str] = Field(default_factory=lambda: list(DEFAULT_IGNORE))
 

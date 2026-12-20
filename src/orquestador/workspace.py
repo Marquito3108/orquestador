@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -40,6 +42,7 @@ class Repo:
     rel: str      # ruta del checkout dentro de la copia de trabajo ("." = la raíz)
     source: str   # repo original
     branch: str
+    base: str = ""  # rama a la que se fusiona al cerrar; vacío en tareas anteriores a ese paso
 
 
 @dataclass
@@ -76,6 +79,13 @@ def planning_dir(profile: ProjectProfile) -> Workdir:
 
 def _has_commit(repo: Path) -> bool:
     return git(repo, "rev-parse", "--verify", "-q", "HEAD", check=False).strip() != ""
+
+
+def current_branch(repo: Path) -> str:
+    name = git(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    if not name or name == "HEAD":
+        raise OrqError(f"{repo} no está en una rama")
+    return name
 
 
 def _add_worktree(source: Path, dest: Path, branch: str, base: str | None) -> None:
@@ -117,9 +127,10 @@ def isolate(profile: ProjectProfile, task_id: str, plan_files: list[str]) -> Wor
     dest = paths.worktrees_dir(profile.slug) / task_id
     branch = branch_name(task_id)
     if iso == "worktree":
-        _add_worktree(root, dest, branch, profile.workspace.base_branch)
+        base = profile.workspace.base_branch or current_branch(root)
+        _add_worktree(root, dest, branch, base)
         _link_dependencies(profile, dest, profile.components)
-        return Workdir(dest, [Repo(".", str(root), branch)])
+        return Workdir(dest, [Repo(".", str(root), branch, base)])
     comps, orphans = components_for(profile, plan_files)
     if orphans:
         raise OrqError("el plan toca archivos fuera de los repos de componentes: " + ", ".join(orphans[:20]))
@@ -128,8 +139,10 @@ def isolate(profile: ProjectProfile, task_id: str, plan_files: list[str]) -> Wor
     dest.mkdir(parents=True, exist_ok=True)
     repos = []
     for c in comps:
-        _add_worktree(root / c.path, dest / c.path, branch, profile.workspace.base_branch)
-        repos.append(Repo(c.path, str(root / c.path), branch))
+        source = root / c.path
+        base = profile.workspace.base_branch or current_branch(source)
+        _add_worktree(source, dest / c.path, branch, base)
+        repos.append(Repo(c.path, str(source), branch, base))
     _link_dependencies(profile, dest, comps)
     return Workdir(dest, repos)
 
@@ -289,6 +302,123 @@ def commit(wd: Workdir, message: str, files: list[str]) -> list[dict]:
         git(cwd, "-c", "user.name=orq", "-c", "user.email=orq@localhost", "commit", "-q", "-m", message)
         out.append({"repo": r.rel, "branch": r.branch, "sha": git(cwd, "rev-parse", "HEAD").strip()})
     return out
+
+
+_ADR_STATUS = re.compile(r"^(Estado:\s*)(\S+)\s*$", re.M)
+
+
+def pending_adrs(wd: Workdir, changed: list[str]) -> list[str]:
+    """ADR del proyecto que esta tarea tocó y que todavía no están aceptados."""
+    found = []
+    for rel in changed:
+        norm = rel.replace("\\", "/")
+        if "/docs/adr/" not in f"/{norm}" or not norm.endswith(".md"):
+            continue
+        path = wd.path / norm
+        if not path.is_file():
+            continue
+        match = _ADR_STATUS.search(path.read_text(encoding="utf-8"))
+        if match and match.group(2) != "aceptado":
+            found.append(norm)
+    return found
+
+
+def accept_adrs(wd: Workdir, rels: list[str], changed: list[str]) -> list[str]:
+    """Pasa a aceptado solo los ADR que el cierre nombró y que esta tarea cambió."""
+    allowed = set(pending_adrs(wd, changed))
+    done = []
+    for rel in rels:
+        norm = rel.replace("\\", "/")
+        if norm not in allowed:
+            raise OrqError(f"el cierre no puede aceptar {norm}: no es un ADR pendiente de esta tarea")
+        path = wd.path / norm
+        text = path.read_text(encoding="utf-8")
+        path.write_text(_ADR_STATUS.sub(r"\1aceptado", text, count=1), encoding="utf-8")
+        done.append(norm)
+    return done
+
+
+def _base_of(profile: ProjectProfile, repo: Repo) -> str:
+    if repo.base:
+        return repo.base
+    if profile.workspace.base_branch:
+        return profile.workspace.base_branch
+    source = Path(repo.source)
+    current = current_branch(source)
+    if current.startswith("orq/"):
+        raise OrqError(f"{source} está en {current}: no hay rama base donde fusionar")
+    return current
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}"], capture_output=True, text=True).stdout
+        return str(pid) in out
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
+def _merge_lock(slug: str, repo_rel: str):
+    folder = paths.home() / "locks"
+    folder.mkdir(parents=True, exist_ok=True)
+    safe = repo_rel.replace("\\", "/").replace("/", "_") or "raiz"
+    lock = folder / f"{slug}-{safe}.lock"
+    deadline = time.time() + 180
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode())
+            return fd, lock
+        except FileExistsError:
+            try:
+                holder = int(lock.read_text(encoding="utf-8").strip() or "0")
+            except (OSError, ValueError):
+                holder = 0
+            if holder and not _pid_alive(holder):
+                lock.unlink(missing_ok=True)
+                continue
+            if time.time() > deadline:
+                raise OrqError(f"otro cierre sigue fusionando {repo_rel}")
+            time.sleep(0.2)
+
+
+def merge_close(profile: ProjectProfile, wd: Workdir, task_id: str, title: str) -> list[str]:
+    """Fusiona cada rama orq/<tarea> a su base con --no-ff. Un repo a la vez."""
+    if not wd.isolated:
+        raise OrqError("no hay rama de tarea que fusionar")
+    merged = []
+    for repo in wd.repos:
+        source = Path(repo.source)
+        base = _base_of(profile, repo)
+        fd, lock = _merge_lock(profile.slug, repo.rel)
+        try:
+            if git(source, "status", "--porcelain").strip():
+                raise OrqError(f"{source} tiene cambios sin commit: no se fusiona {repo.branch}")
+            current = current_branch(source)
+            if current != base:
+                raise OrqError(f"{source} está en {current}, no en la base {base}")
+            already = subprocess.run(["git", "merge-base", "--is-ancestor", repo.branch, base], cwd=source,
+                                     capture_output=True)
+            if already.returncode == 0:
+                merged.append(f"{repo.rel}:{base}")
+                continue
+            proc = subprocess.run(
+                ["git", "-c", "user.name=orq", "-c", "user.email=orq@localhost",
+                 "merge", "--no-ff", "-m", f"{task_id}: {title}", repo.branch],
+                cwd=source, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if proc.returncode != 0:
+                git(source, "merge", "--abort", check=False)
+                raise OrqError(f"el merge de {repo.branch} a {base} falló: {proc.stderr.strip() or proc.stdout.strip()}")
+            merged.append(f"{repo.rel}:{base}")
+        finally:
+            os.close(fd)
+            lock.unlink(missing_ok=True)
+    return merged
 
 
 def push(wd: Workdir, remote: str, commits: list[dict]) -> list[str]:
