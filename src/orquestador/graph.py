@@ -1,7 +1,8 @@
 ﻿"""Grafo de una tarea en LangGraph, persistido en SQLite (un hilo por tarea: thread_id = id de la tarea).
 
   verify     : prepare -> plan -> triage -> finalize                      (solo analiza y propone; nada se escribe)
-  supervised : prepare -> plan -> triage -> gate_plan(persona) -> implement -> checks -> review -> gate_close(persona)
+  supervised : prepare -> plan -> triage -> gate_plan(persona) -> implement -> tester -> e2e -> devops
+               -> checks -> review -> gate_close(persona)
                -> finalize. Reintentos agotados o violación de permisos -> human (persona).
   full       : igual que supervised, pero los gates se aprueban solos. Preguntas, ADR y trabajo fuera de alcance van al
                backlog sin detenerse; reintentos agotados -> defer (backlog, la tarea queda `deferred`).
@@ -270,32 +271,45 @@ def build(ctx: Ctx, checkpointer) -> Any:
             return {"status": "rejected", "plan_action": "reject", "detail": f"GATE-PLAN: {why}"}
         return {"plan_action": "approve", "detail": f"GATE-PLAN aprobado por {decision['by']}"}
 
-    def implement(state: TaskState) -> dict:
-        """Cada zona del plan la escribe su agente (código, pruebas, e2e, infra). El orquestador corre los comandos después."""
-        wd = _wd(state)
-        baseline = state.get("baseline") or ({} if wd.isolated else ws.snapshot(wd.path))
+    def _groups(state: TaskState) -> dict[str, list[str]]:
         groups = split(state.get("plan", {}).get("files", []))
         if not any(groups.values()):
-            groups = {"implementer": []}
-        cost, violations = state.get("cost_usd", 0.0), []
-        for role in WRITERS:
-            if role not in groups or (role != "implementer" and not groups[role]):
-                continue
-            if role == "implementer" and not groups[role] and any(groups.get(r) for r in WRITERS if r != role):
-                continue
-            before = set(ws.changed_files(wd, baseline, p.workspace.ignore))
-            state = {**state, "cost_usd": cost}
-            _, cost = call(state, role, prompts.writer_prompt(role, state["requirement"], state["plan"], groups[role],
-                                                              state.get("feedback", "")), prompts.IMPL_SCHEMA)
-            for f in ws.changed_files(wd, baseline, p.workspace.ignore):
-                if f not in before and owner_of(f) != role:
-                    violations.append(f"{f}: lo cambió {role} y esa ruta es de {owner_of(f)}")
-        removed = ws.remove_planned(wd, state.get("plan", {}).get("remove") or [])
-        if removed:
-            _progress(state["task_id"], "quitó " + ", ".join(removed))
-        changed = ws.changed_files(wd, baseline, p.workspace.ignore)
-        return {"baseline": baseline, "changed": changed,
-                "violations": violations + check_changes(p.permissions, changed), "cost_usd": cost}
+            groups = {role: [] for role in WRITERS}
+        return groups
+
+    def _writer_runs(role: str, groups: dict[str, list[str]]) -> bool:
+        if role == "implementer":
+            return bool(groups.get("implementer")) or not any(groups.get(r) for r in WRITERS if r != "implementer")
+        return bool(groups.get(role))
+
+    def _write(role: str):
+        """Un nodo por escritor. Si ese agente se corta, el reintento reanuda aquí y no repite a los anteriores."""
+        def node(state: TaskState) -> dict:
+            wd = _wd(state)
+            baseline = state.get("baseline") or ({} if wd.isolated else ws.snapshot(wd.path))
+            groups = _groups(state)
+            # Una vuelta nueva empieza en el implementador y borra las violaciones de la vuelta anterior.
+            violations = [] if role == "implementer" else list(state.get("violations") or [])
+            cost = state.get("cost_usd", 0.0)
+            if _writer_runs(role, groups):
+                before = set(ws.changed_files(wd, baseline, p.workspace.ignore))
+                state = {**state, "cost_usd": cost, "baseline": baseline}
+                _, cost = call(state, role, prompts.writer_prompt(role, state["requirement"], state["plan"], groups[role],
+                                                                  state.get("feedback", "")), prompts.IMPL_SCHEMA)
+                for f in ws.changed_files(wd, baseline, p.workspace.ignore):
+                    if f not in before and owner_of(f) != role:
+                        violations.append(f"{f}: lo cambió {role} y esa ruta es de {owner_of(f)}")
+            upd: dict = {"baseline": baseline, "violations": violations, "cost_usd": cost}
+            if role == WRITERS[-1]:
+                removed = ws.remove_planned(wd, state.get("plan", {}).get("remove") or [])
+                if removed:
+                    _progress(state["task_id"], "quitó " + ", ".join(removed))
+                changed = ws.changed_files(wd, baseline, p.workspace.ignore)
+                upd["changed"] = changed
+                upd["violations"] = violations + check_changes(p.permissions, changed)
+            return upd
+        node.__name__ = "implement" if role == "implementer" else role
+        return node
 
     def checks(state: TaskState) -> dict:
         _progress(state["task_id"], "corriendo build, test y lint")
@@ -492,7 +506,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
             return END
         return "plan" if state.get("plan_action") in ("revise", "edit") else "isolate"
 
-    def after_implement(state: TaskState) -> str:
+    def after_writers(state: TaskState) -> str:
         if state.get("violations"):
             return "escalate" if state["mode"] == "full" else "human"
         return "checks"
@@ -517,7 +531,9 @@ def build(ctx: Ctx, checkpointer) -> Any:
     g = StateGraph(TaskState)
     for name, fn in (("prepare", prepare), ("explore", explore), ("plan", plan), ("ux", ux), ("triage", triage),
                      ("gate_plan", gate_plan),
-                     ("isolate", isolate), ("implement", implement), ("checks", checks), ("retry_checks", retry_checks), ("review", review),
+                     ("isolate", isolate), ("implement", _write("implementer")), ("tester", _write("tester")),
+                     ("e2e", _write("e2e")), ("devops", _write("devops")),
+                     ("checks", checks), ("retry_checks", retry_checks), ("review", review),
                      ("retry_review", retry_review), ("escalate", escalate), ("human", human), ("defer", defer),
                      ("gate_close", gate_close), ("finalize", finalize)):
         g.add_node(name, fn)
@@ -529,7 +545,10 @@ def build(ctx: Ctx, checkpointer) -> Any:
     g.add_conditional_edges("triage", after_triage, ["finalize", "gate_plan"])
     g.add_conditional_edges("gate_plan", after_gate_plan, ["plan", "isolate", END])
     g.add_edge("isolate", "implement")
-    g.add_conditional_edges("implement", after_implement, ["escalate", "human", "checks"])
+    g.add_edge("implement", "tester")
+    g.add_edge("tester", "e2e")
+    g.add_edge("e2e", "devops")
+    g.add_conditional_edges("devops", after_writers, ["escalate", "human", "checks"])
     g.add_conditional_edges("checks", after_checks, ["review", "retry_checks"])
     g.add_conditional_edges("retry_checks", after_retry, ["implement", "human", "defer"])
     g.add_conditional_edges("review", after_review, ["gate_close", "retry_review"])

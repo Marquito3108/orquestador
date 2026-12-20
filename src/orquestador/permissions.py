@@ -111,6 +111,35 @@ def scope_command(cmd: str, path: str, manager: str | None = None) -> str | None
     return " ".join([pm, _MANAGER_FLAG[pm], path, *parts[1:]])
 
 
+SUITE_ROLES = ("tester", "e2e")
+
+
+def _norm_cmd(cmd: str) -> str:
+    return " ".join(cmd.split())
+
+
+def suite_commands(profile: ProjectProfile) -> list[str]:
+    """Comandos `test` del perfil, y su forma anclada a cada componente. El orquestador los corre en checks."""
+    out: list[str] = []
+    for comp in profile.components:
+        cmd = comp.commands.test
+        if not cmd:
+            continue
+        raw = _norm_cmd(cmd)
+        out.append(raw)
+        scoped = scope_command(cmd, comp.path, comp.package_manager)
+        if scoped:
+            out.append(_norm_cmd(scoped))
+    return list(dict.fromkeys(out))
+
+
+def _is_suite(cmd: str, suite: list[str], prefixes: bool) -> bool:
+    c = _norm_cmd(cmd)
+    if c in suite:
+        return True
+    return prefixes and any(c.startswith(s + " ") for s in suite)
+
+
 def agent_commands(profile: ProjectProfile) -> list[str]:
     """Comandos que el agente puede ejecutar: los del perfil, y en cada componente que no es la raíz la forma
     `npm --prefix <ruta> ...` (o el flag de su gestor) en vez del comando pelado."""
@@ -135,6 +164,15 @@ def agent_commands(profile: ProjectProfile) -> list[str]:
                     if scoped:
                         out.append(scoped)
     return list(dict.fromkeys(out))
+
+
+def commands_for(role: str, profile: ProjectProfile) -> list[str]:
+    """El tester y el e2e compilan. La suite la corre el orquestador, con su propio tope."""
+    cmds = agent_commands(profile)
+    if role not in SUITE_ROLES:
+        return cmds
+    suite = suite_commands(profile)
+    return [c for c in cmds if not _is_suite(c, suite, profile.permissions.command_prefixes)]
 
 
 def command_allowed(perms: Permissions, cmd: str) -> bool:
@@ -186,9 +224,12 @@ def grant_for(role: str, profile: ProjectProfile) -> ToolGrant:
         g.allowed += ["Edit", "Write", "Bash"]
         g.allowed += [_scoped(t, p) for p in perms.write_paths for t in ("Edit", "Write")]
         g.disallowed += [_scoped(t, p) for p in perms.protected_paths + perms.secret_paths for t in ("Edit", "Write")]
-        cmds = agent_commands(profile)
+        cmds = commands_for(role, profile)
         if cmds:
             g.allowed += [f"Bash({c}:*)" if perms.command_prefixes else f"Bash({c})" for c in cmds]
+        if role in SUITE_ROLES:
+            for cmd in suite_commands(profile):
+                g.disallowed += [f"Bash({cmd})", f"Bash({cmd} *)", f"Bash({cmd}:*)"]
         for denied in DENIED_COMMANDS:
             g.disallowed += [f"Bash({denied})", f"Bash({denied} *)", f"Bash({denied}:*)"]
     g.tools = list(dict.fromkeys(g.tools))

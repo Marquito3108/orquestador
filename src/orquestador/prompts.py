@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 from .adr import AdrStore
-from .permissions import agent_commands, scope_command
+from .permissions import agent_commands, commands_for, scope_command
 from .profile import ARCHITECTURES, ProjectProfile
 
 MAX_CONVENTIONS_CHARS = 20_000
@@ -84,8 +84,11 @@ ROLE_INTRO = {
     "implementer": "Eres el IMPLEMENTADOR. Aplica el plan aprobado con el cambio mínimo, SOLO en los archivos de código que "
                    "te indican (ni pruebas ni infraestructura: tienen su propio agente). No ejecutes git.",
     "tester": "Eres el TESTER. Escribes SOLO las pruebas de tu lista, acordes al código que ya implementó el implementador. "
+              "Puedes compilar. No corras la suite de pruebas: el orquestador la ejecuta cuando termines. "
               "No modifiques el código de producción ni ejecutes git.",
-    "e2e": "Eres el TESTER E2E. Escribes SOLO las pruebas de extremo a extremo de tu lista. No toques el resto ni ejecutes git.",
+    "e2e": "Eres el TESTER E2E. Escribes SOLO las pruebas de extremo a extremo de tu lista. "
+           "Puedes compilar. No corras la suite de pruebas: el orquestador la ejecuta cuando termines. "
+           "No toques el resto ni ejecutes git.",
     "devops": "Eres DEVOPS. Modificas SOLO los archivos de infraestructura de tu lista (Docker, CI, Terraform, k8s). "
               "No toques código de aplicación ni ejecutes git.",
     "reviewer": "Eres el REVISOR. No tienes herramientas: juzga el diff con el plan, las convenciones y el resultado de los "
@@ -98,7 +101,7 @@ ROLE_INTRO = {
 }
 
 
-def project_context(profile: ProjectProfile) -> str:
+def project_context(profile: ProjectProfile, commands: list[str] | None = None, hide_suite: bool = False) -> str:
     p = profile
     lines = [f"# Proyecto: {p.name}",
              f"Arquitectura: {p.architecture} ({ARCHITECTURES[p.architecture]})" + (f". {p.architecture_notes}" if p.architecture_notes else ""),
@@ -108,7 +111,8 @@ def project_context(profile: ProjectProfile) -> str:
     if p.components:
         lines.append("\n## Componentes")
         for c in p.components:
-            cmds = ", ".join(f"{k}: `{scope_command(v, c.path, c.package_manager) or v}`" for k, v in c.commands.items()) or "sin comandos"
+            shown_cmds = [(k, v) for k, v in c.commands.items() if not (hide_suite and k == "test")]
+            cmds = ", ".join(f"{k}: `{scope_command(v, c.path, c.package_manager) or v}`" for k, v in shown_cmds) or "sin comandos"
             fw = f" [{', '.join(c.frameworks)}]" if c.frameworks else ""
             lines.append(f"- {c.name} (`{c.path}`, {c.kind}, {'/'.join(c.languages) or '?'}{fw}) — {cmds}")
     if p.workspace.isolation == "multi_repo":
@@ -120,7 +124,7 @@ def project_context(profile: ProjectProfile) -> str:
               f"- Escritura: {', '.join(perms.write_paths)}",
               f"- Protegido (no se escribe): {', '.join(perms.protected_paths) or '-'}",
               f"- Secreto (no se lee): {', '.join(perms.secret_paths) or '-'}",
-              f"- Comandos permitidos: {', '.join(f'`{c}`' for c in agent_commands(p)) or 'ninguno'}"
+              f"- Comandos permitidos: {', '.join(f'`{c}`' for c in (agent_commands(p) if commands is None else commands)) or 'ninguno'}"
               + (" (admiten argumentos extra)" if perms.command_prefixes else " (exactos)"),
               f"- Red: {'sí' if perms.network else 'no'}. Git: solo el orquestador."]
     adrs = AdrStore.for_project(p.slug).summary()
@@ -148,7 +152,10 @@ def _conventions(profile: ProjectProfile) -> str:
 
 def system_prompt(role: str, profile: ProjectProfile) -> str:
     rule = f"\n\n{EXACT_COMMANDS}" if role in WRITER_ROLES else ""
-    return ROLE_INTRO[role] + rule + "\n\n" + project_context(profile) + "\n\nResponde SOLO con el JSON del esquema."
+    shown = commands_for(role, profile) if role in WRITER_ROLES else None
+    hide = role in ("tester", "e2e")
+    return (ROLE_INTRO[role] + rule + "\n\n" + project_context(profile, shown, hide_suite=hide)
+            + "\n\nResponde SOLO con el JSON del esquema.")
 
 
 def _req(requirement: str) -> str:

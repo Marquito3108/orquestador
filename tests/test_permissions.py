@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from orquestador.permissions import check_changes, command_allowed, grant_for, matches
+from orquestador.permissions import check_changes, command_allowed, commands_for, grant_for, matches
 from orquestador.profile import Commands, Component, Permissions, ProjectProfile
 from orquestador.prompts import project_context, system_prompt
 
@@ -57,6 +57,14 @@ def test_grant_scopes_npm_to_each_component_instead_of_the_bare_command():
     assert "Bash(npm --prefix backend run build)" in allowed
     assert "Bash(pnpm --dir frontend test)" in allowed
     assert "Bash(npm --prefix backend --prefix backend test)" not in allowed
+    tester = grant_for("tester", p).allowed
+    assert "Bash(npm --prefix backend run build)" in tester
+    assert "Bash(npm --prefix backend test)" not in tester
+    assert "Bash(pnpm --dir frontend test)" not in tester
+    assert "Bash(npm --prefix backend test)" in grant_for("tester", p).disallowed
+    assert commands_for("e2e", p) == ["npm --prefix backend run build"]
+    assert "suite de pruebas" in system_prompt("tester", p)
+    assert "`npm --prefix backend test`" not in system_prompt("tester", p)
     text = project_context(p)
     assert "`npm --prefix backend test`" in text and "`pnpm --dir frontend test`" in text
 
