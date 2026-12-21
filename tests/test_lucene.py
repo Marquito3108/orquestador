@@ -7,7 +7,7 @@ from pydantic import ValidationError
 from orquestador import lucene_index, paths
 from orquestador.errors import OrqError
 from orquestador.graph import start
-from orquestador.lucene_index import documents, search, sync
+from orquestador.lucene_index import documents, search, source_query, sync
 from orquestador.profile import ProjectProfile, save
 
 
@@ -42,6 +42,49 @@ def test_search_finds_the_spec_and_rebuilds_when_it_changes(ctx_factory, repo):
     spec.write_text("Ahora la fuente dice: usar el codigo HEX-88.\n", encoding="utf-8")
     assert any("HEX-88" in hit["snippet"] for hit in search(ctx.profile, "codigo HEX-88"))
     assert not any("HEX-77" in hit["snippet"] for hit in search(ctx.profile, "codigo HEX-77"))
+
+
+def test_source_query_prefers_the_note_identifiers():
+    q = source_query("¿Qué roles usan US-02b?", "REQ-090 no está en la solicitud",
+                     "SEC-07 pide permiso real " + ("relleno " * 80) + " TOKEN-QUE-NO-DEBE-MANDAR")
+    assert "US-02b" in q and "REQ-090" in q
+    assert "TOKEN-QUE-NO-DEBE-MANDAR" not in q and "SEC-07" not in q
+    assert q.index("US-02b") < q.index("roles")
+
+
+def test_source_query_uses_the_ids_the_project_declares(ctx_factory):
+    """ADR 0032: sin prefijos fijos de ningún proyecto. Si el perfil declara [trace], solo cuentan esos ids."""
+    from orquestador.lucene_index import spec_ids
+    from orquestador.profile import Traceability
+    ctx = ctx_factory()
+    assert spec_ids("ver UTF-8, ISO-27001 y SR-7.2") == ["SR-7.2"]  # genérico, sin normas conocidas
+    ctx.profile.trace = Traceability(prefixes=["SR"])
+    assert spec_ids("SR-7 y US-4", ctx.profile) == ["SR-7"]
+    q = source_query("Duda", "", "Implementar SR-7 y US-4", ctx.profile)
+    assert q.startswith("SR-7") and "US-4" not in q
+
+
+def test_search_finds_text_past_the_old_200k_cut(ctx_factory, repo):
+    docs = repo / "docs"
+    docs.mkdir()
+    (docs / "spec.md").write_text(("bloque de relleno sin la regla.\n" * 8000)
+                                 + "Al final la fuente fija UNIQUE-TAIL-RULE.\n", encoding="utf-8")
+    ctx = ctx_factory()
+    ctx.profile = ctx.profile.model_copy(update={"corpus": ["docs"]})
+    save(ctx.profile)
+    hits = search(ctx.profile, "UNIQUE-TAIL-RULE")
+    assert any("UNIQUE-TAIL-RULE" in hit["snippet"] for hit in hits)
+
+
+def test_corpus_exclude_skips_declared_noise(ctx_factory, repo):
+    docs = repo / "docs"
+    (docs / "entrada").mkdir(parents=True)
+    (docs / "spec.md").write_text("regla vigente HEX-77\n", encoding="utf-8")
+    (docs / "entrada" / "viejo.md").write_text("regla vieja HEX-77\n", encoding="utf-8")
+    ctx = ctx_factory()
+    ctx.profile = ctx.profile.model_copy(update={"corpus": ["docs"], "corpus_exclude": ["docs/entrada/**"]})
+    rels = [rel for rel, _ in documents(ctx.profile)]
+    assert rels == ["docs/spec.md"]
 
 
 def test_declared_spec_reaches_the_explorer(ctx_factory, repo):

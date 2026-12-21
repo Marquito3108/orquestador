@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -68,17 +70,50 @@ class ClaudeRunner:
             f.write(call.system)
             system_file = Path(f.name)
         try:
-            proc = subprocess.run(self.argv(call, system_file), input=call.prompt, cwd=call.cwd.resolve(), capture_output=True,
-                                  text=True, encoding="utf-8", errors="replace", timeout=call.timeout_s)
-        except subprocess.TimeoutExpired as e:
-            raise AgentTimeout(f"{call.role}: el agente superó {call.timeout_s}s") from e
+            proc = subprocess.Popen(self.argv(call, system_file), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, cwd=call.cwd.resolve(), text=True, encoding="utf-8",
+                                    errors="replace", start_new_session=os.name != "nt")
+            try:
+                stdout, stderr = proc.communicate(call.prompt, timeout=call.timeout_s)
+            except subprocess.TimeoutExpired:
+                _stop_tree(proc)
+                stdout, stderr = proc.communicate()
+                _write_log(call, stdout, stderr, timed_out=True)
+                # AgentTimeout (es un OrqError): el grafo le pide continuar sobre lo que ya escribió (ADR 0024)
+                raise AgentTimeout(f"{call.role}: el agente superó {call.timeout_s}s") from None
+            log = _write_log(call, stdout, stderr)
+            if proc.returncode != 0:
+                raise OrqError(f"{call.role}: claude terminó con código {proc.returncode} (ver {log})")
+            return AgentResult(output=parse_output(stdout), cost_usd=_cost(stdout), raw=stdout)
         finally:
             system_file.unlink(missing_ok=True)
-        log = paths.logs_dir() / f"{call.task_id or 'sin-tarea'}-{call.role}.log"
-        log.write_text(proc.stdout + "\n--- stderr ---\n" + proc.stderr, encoding="utf-8")
-        if proc.returncode != 0:
-            raise OrqError(f"{call.role}: claude terminó con código {proc.returncode} (ver {log})")
-        return AgentResult(output=parse_output(proc.stdout), cost_usd=_cost(proc.stdout), raw=proc.stdout)
+
+
+def _write_log(call: AgentCall, stdout: str | None, stderr: str | None, timed_out: bool = False) -> Path:
+    log = paths.logs_dir() / f"{call.task_id or 'sin-tarea'}-{call.role}.log"
+    text = (stdout or "") + "\n--- stderr ---\n" + (stderr or "")
+    if timed_out:
+        text += f"\n--- timeout {call.timeout_s}s ---\n"
+    log.write_text(text, encoding="utf-8")
+    return log
+
+
+def _stop_tree(proc: subprocess.Popen) -> None:
+    """Corta al agente y a los procesos que lanzó (Maven, npm). Si no, la suite sigue después del tope."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, text=True)
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            proc.kill()
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
 
 
 def _cost(stdout: str) -> float:

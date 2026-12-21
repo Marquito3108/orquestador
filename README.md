@@ -14,18 +14,23 @@ No hay tope de archivos por tarea: los cambios grandes se revisan por partes (AD
 
 El trabajo se reparte entre agentes. El explorador lee el proyecto, el planificador (Opus) arma el plan y, si hay interfaz,
 un validador de UX lo juzga. Tras aprobarlo, escriben por separado el implementador (código), el tester (pruebas), el de
-e2e y devops (infraestructura): cada uno solo en los archivos de su zona. El orquestador levanta el entorno (`setup`) y
-corre build, test, lint, e2e y audit (audit es consultivo). El revisor juzga el diff. Antes de dejar una nota abierta en
-el backlog, el PO consulta la solicitud y el índice de specs: si la fuente ya la responde o no la respalda, la cierra. No
-decide si la tarea sigue, y nunca cierra un hueco de trazabilidad, algo fuera de alcance ni algo bloqueado (ADR 0028). En `verify` el flujo termina en el plan; en `supervised` una persona aprueba cada gate; en
-`full` el orquestador sigue y solo se detiene en lo crítico. Si un agente se pasa de su tope, continúa una vez sobre lo
-que ya escribió; si vuelve a pasarse, la tarea queda en `failed` y el mismo `orq run` reintenta ese paso sobre la rama
-que ya tenía. Cada reintento rehace solo las zonas implicadas en el fallo, y `gates.max_task_minutes` pone un tope de
-tiempo activo a la tarea (ADR 0024). Si se agotan los reintentos, queda en `deferred` con el trabajo sin commitear; el
-mismo `orq run` la reabre en ese worktree y vuelve a implementar con el motivo a la vista. Reabrirla, o aprobar un
-reintento en el GATE-HUMAN, reinicia la huella del fallo y el tope de tiempo cuenta desde ese momento. Una derivada es una tarea con los mismos estados.
-`orq signals` y `orq task status` dicen cuándo entra en curso y cuándo termina (`done`, `failed`, `deferred`,
-`waiting_gate`, `aborted`).
+e2e y devops (infraestructura): cada uno solo en los archivos de su zona. El tester y el e2e escriben las pruebas y pueden
+compilar; las suites las corre el orquestador. Levanta el entorno (`setup`) y corre build, test, lint, e2e y audit (audit
+es consultivo). El revisor juzga el diff. Antes de dejar una nota abierta en el backlog, el PO consulta la solicitud y la
+fuente de verdad: busca en el índice Lucene por los ids de spec de la nota (los que declara el proyecto), no por el
+requerimiento entero, y si el trozo no alcanza lee el documento declarado. Si la fuente ya la responde o no la respalda,
+la cierra. No decide si la tarea sigue, y nunca cierra un hueco de trazabilidad, algo fuera de alcance ni algo bloqueado
+(ADR 0028). En `verify` el flujo termina en el plan; en `supervised` una persona aprueba cada gate; en `full` el
+orquestador sigue y solo se detiene en lo crítico. Si un agente se pasa de su tope, continúa una vez sobre lo que ya
+escribió; si vuelve a pasarse, la tarea queda en `failed` y el mismo `orq run` reanuda ese escritor sobre la rama que ya
+tenía, sin repetir a los que ya terminaron. Cada reintento rehace solo las zonas implicadas en el fallo, y
+`gates.max_task_minutes` pone un tope de tiempo activo a la tarea (ADR 0024). Si se agotan los reintentos, queda en
+`deferred` con el trabajo sin commitear; el mismo `orq run` la reabre en ese worktree y vuelve a implementar con el
+motivo a la vista. Reabrirla, o aprobar un reintento en el GATE-HUMAN, reinicia la huella del fallo y el tope de tiempo
+cuenta desde ese momento. Con `workspace.merge_on_close`, el cierre aprobado fusiona `orq/<tarea>` a la rama base con
+`--no-ff`. En `supervised` esa fusión espera el GATE-CIERRE; en `full` solo es automática si el plan es de riesgo bajo
+(ADR 0031). Una derivada es una tarea con los mismos estados. `orq signals` y `orq task status` dicen cuándo entra en
+curso y cuándo termina (`done`, `failed`, `deferred`, `waiting_gate`, `aborted`).
 
 Cada tarea tiene un id corto, `<n>-<título>` (`14-crear-contrasena`), y basta el número para cualquier comando:
 `orq run 14` (ADR 0023).

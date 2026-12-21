@@ -51,8 +51,10 @@ def review(ctx: Any, task_id: str | None, kind: str, title: str, detail: str, re
            derived: dict | None = None) -> Verdict:
     profile = ctx.profile
     files = list((derived or {}).get("files") or [])
-    query = " ".join(part.strip() for part in (title, detail, requirement, " ".join(files)) if part and str(part).strip())
-    source = lucene_index.excerpts(profile, query) if query else ""
+    query = lucene_index.source_query(title, detail, requirement, profile)
+    if files:
+        query = (query + " " + " ".join(files)).strip()
+    source = lucene_index.excerpts(profile, query, limit=8) if query else ""
     system = prompts.system_prompt("po", profile)
     if derived is not None:
         prompt = prompts.derived_prompt(title, requirement, files, list(derived.get("changed") or []),

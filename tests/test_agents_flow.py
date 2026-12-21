@@ -1,6 +1,8 @@
 """Agentes por zona, sobre los modos verify / supervised / full."""
+import pytest
 from conftest import plan, writer
 
+from orquestador.errors import OrqError
 from orquestador.graph import resume, start
 from orquestador.owners import owner_of, split
 from orquestador.profile import Component
@@ -37,6 +39,33 @@ def test_full_calls_only_the_owners_of_the_plan(ctx_factory):
         return ctx.runner.calls[[c.role for c in ctx.runner.calls].index(role)].prompt.split("Archivos de tu zona")[1]
     assert "- app.py" in zone("implementer") and "test_app" not in zone("implementer")
     assert "- tests/test_app.py" in zone("tester") and "- Dockerfile" in zone("devops")
+
+
+def test_tester_timeout_retries_only_the_tester(ctx_factory):
+    seen = {"implementer": 0, "tester": 0}
+
+    def impl(call):
+        seen["implementer"] += 1
+        return writer("app.py")(call)
+
+    def tester(call):
+        seen["tester"] += 1
+        if seen["tester"] == 1:
+            (call.cwd / "tests").mkdir(exist_ok=True)
+            (call.cwd / "tests" / "test_app.py").write_text("parcial\n", encoding="utf-8")
+            raise OrqError("tester: el agente superó 1200s")
+        assert (call.cwd / "tests" / "test_app.py").read_text(encoding="utf-8") == "parcial\n"
+        return {"summary": "ok", "files": ["tests/test_app.py"]}
+
+    ctx = ctx_factory({"planner": plan(files=["app.py", "tests/test_app.py"]), "implementer": impl, "tester": tester})
+    ctx.db.create_task("ZT", "demo", "t", "req", "full")
+    with pytest.raises(OrqError, match="tester"):
+        start(ctx, "ZT")
+    assert ctx.db.task("ZT")["status"] == "failed"
+    res = start(ctx, "ZT")
+    assert res["status"] == "done", res.get("values", {}).get("detail")
+    assert seen == {"implementer": 1, "tester": 2}
+    assert any("Reintento tras fallo en tester" in r["title"] for r in ctx.db.backlog("demo"))
 
 
 def test_writer_outside_its_zone_is_a_violation(ctx_factory):

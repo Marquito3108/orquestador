@@ -80,7 +80,8 @@ def ctx_factory(repo):
     def make(scripts=None, root=None, jira_factory=None, **kw):
         db = Db()
         dbs.append(db)
-        profile = make_profile(root or repo, **kw)
+        workspace = kw.pop("workspace", None)
+        profile = make_profile(root or repo, workspace=workspace, **kw)
         db.upsert_project(profile.slug, profile.name, profile.root, "x")
         ctx = Ctx(profile, FakeRunner(scripts or {}), db)
         if jira_factory:
