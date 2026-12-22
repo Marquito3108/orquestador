@@ -4,6 +4,18 @@ Orquestador multiagente que no está atado a ningún stack, sobre LangGraph y SQ
 con `orq init`, que registra su arquitectura, lenguajes, componentes y comandos, permisos, modelos, espacio de trabajo,
 publicación de cambios y Jira. Después recibe tareas en uno de tres modos.
 
+## Skills
+
+Las skills del chat viven en `skills/` y también en `.cursor/skills/` y `.claude/skills/`, para que Cursor y Claude las
+carguen al abrir el repo en Windows o en macOS.
+
+| Skill | Para qué |
+|---|---|
+| `orq-chat` | Opera este orquestador desde el chat: init, verify, supervised, full, gates y Jira. |
+| `handoff` | Deja el estado de la sesión listo para retomarlo en otro chat. |
+
+En Windows el lanzador es `orq.cmd`. En macOS y Linux es `./orq`.
+
 | Modo | Qué hace | Quién aprueba |
 |---|---|---|
 | `verify` | Analiza y propone (plan, preguntas, tareas sugeridas, ADR). No toca archivos. | Nadie: el plan es el entregable |
@@ -23,13 +35,23 @@ el orquestador sigue y solo se detiene en lo crítico. Si un agente se pasa de t
 
 ## Instalación
 
+Windows:
+
 ```powershell
 py -3.13 -m venv .venv
 .venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
-El lanzador es `orq.cmd` en la raíz del repo, que usa el Python del `.venv`. `orq.exe` de `.venv\Scripts` puede estar
-bloqueado por la política del equipo. También funciona `python -m orquestador`.
+macOS y Linux:
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e ".[dev]"
+chmod +x orq
+```
+
+El lanzador de Windows es `orq.cmd` y el de macOS/Linux es `orq`; los dos usan el Python del `.venv`. `orq.exe` de
+`.venv\Scripts` puede estar bloqueado por la política del equipo. También funciona `python -m orquestador`.
 
 SQLite y LangGraph entran con ese `pip install`. No se piden otra vez en el init. Lucene necesita un JDK 21 (`java` y
 `javac`) ya instalado; si no está, el init avisa y puede seguir sin índice. Graphify no se instala a mano: el init
@@ -40,43 +62,45 @@ incluye perfiles, `orq.db`, checkpoints, worktrees, logs de los agentes y ADR po
 
 ## Uso
 
-```powershell
-.\orq.cmd init C:\ruta\al\proyecto        # interactivo; --yes acepta lo detectado
-.\orq.cmd show --project mi-proyecto
+En Windows el comando es `.\orq.cmd`. En macOS y Linux es `./orq`. Los ejemplos escriben `orq`.
 
-.\orq.cmd task new --project mi-proyecto --mode verify --title "Analizar login" --requirement "..."
-.\orq.cmd run <tarea>
+```powershell
+orq init C:\ruta\al\proyecto        # interactivo; --yes acepta lo detectado
+orq show --project mi-proyecto
+
+orq task new --project mi-proyecto --mode verify --title "Analizar login" --requirement "..."
+orq run <tarea>
 
 # supervised: la tarea se detiene en cada gate
-.\orq.cmd gate show <tarea>
-.\orq.cmd gate approve <tarea> <hash8>     # o: gate reject <tarea> --reason "..."
+orq gate show <tarea>
+orq gate approve <tarea> <hash8>     # o: gate reject <tarea> --reason "..."
 
 # en el GATE-PLAN también se puede pedir otro plan o editarlo (vuelve al gate con hash nuevo)
-.\orq.cmd gate revise <tarea> <hash8> --feedback "..."
-.\orq.cmd gate show <tarea> --json --out plan.json
-.\orq.cmd gate edit <tarea> <hash8> --plan-file plan.json
+orq gate revise <tarea> <hash8> --feedback "..."
+orq gate show <tarea> --json --out plan.json
+orq gate edit <tarea> <hash8> --plan-file plan.json
 
 # plan pensado en el chat: no se llama al planificador; pasa por las mismas verificaciones
-.\orq.cmd task new --project mi-proyecto --mode supervised --title "..." --requirement "..." --plan-file plan.json
+orq task new --project mi-proyecto --mode supervised --title "..." --requirement "..." --plan-file plan.json
 
 # full: el orquestador ejecuta, se aprueba y lanza las tareas derivadas
-.\orq.cmd task new --project mi-proyecto --mode full --title "..." --requirement "..."
-.\orq.cmd auto --project mi-proyecto
-.\orq.cmd backlog list --project mi-proyecto
-.\orq.cmd backlog promote <id> --mode supervised   # o: backlog resolve <id> --note "..."
+orq task new --project mi-proyecto --mode full --title "..." --requirement "..."
+orq auto --project mi-proyecto
+orq backlog list --project mi-proyecto
+orq backlog promote <id> --mode supervised   # o: backlog resolve <id> --note "..."
 
 # Jira (si se conectó en el init)
-.\orq.cmd jira test --project mi-proyecto
-.\orq.cmd jira inbox --project mi-proyecto
-.\orq.cmd jira take PROJ-123 --mode supervised
+orq jira test --project mi-proyecto
+orq jira inbox --project mi-proyecto
+orq jira take PROJ-123 --mode supervised
 
-.\orq.cmd tui                              # panel en vivo (se abre solo en otra terminal)
-.\orq.cmd tui --autostart off              # no abrirlo automáticamente
-.\orq.cmd adr list                         # ADR del diseño del orquestador
-.\orq.cmd adr list --project mi-proyecto   # decisiones del orquestador en ese proyecto
-.\orq.cmd graph                            # grafo LangGraph en Mermaid
-.\orq.cmd map --project mi-proyecto        # mapa de código Graphify (bajo ORQ_HOME)
-.\orq.cmd map --project mi-proyecto --query "how does auth reach vacantes"
+orq tui                              # panel en vivo (se abre solo en otra terminal)
+orq tui --autostart off              # no abrirlo automáticamente
+orq adr list                         # ADR del diseño del orquestador
+orq adr list --project mi-proyecto   # decisiones del orquestador en ese proyecto
+orq graph                            # grafo LangGraph en Mermaid
+orq map --project mi-proyecto        # mapa de código Graphify (bajo ORQ_HOME)
+orq map --project mi-proyecto --query "how does auth reach vacantes"
 ```
 
 ## El TUI
@@ -129,6 +153,10 @@ Ver `docs/adr/` (ADR propios del orquestador). En resumen:
 
 ```powershell
 .venv\Scripts\python.exe -m pytest -q
+```
+
+```bash
+.venv/bin/python -m pytest -q
 ```
 
 Matrices de pruebas en `docs/pruebas/`.
