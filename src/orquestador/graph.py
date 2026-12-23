@@ -578,11 +578,29 @@ def build(ctx: Ctx, checkpointer) -> Any:
         except OrqError as e:
             po.admit(ctx, state["task_id"], "decision", f"No se pudo actualizar {key} en Jira", str(e))
 
+    def _not_done(state: TaskState) -> list[str]:
+        """Lo que impide decir «hecho = sí» (ADR 0019): huecos de trazabilidad, ids sin `verified` y lo bloqueado."""
+        return ([f"trazabilidad: {g}" for g in state.get("trace_gaps", [])]
+                + tr.unverified(state.get("plan", {}), state.get("review", {}).get("traces") or {})
+                + [f"bloqueado ({h['role']}): {b}" for h in state.get("handoff") or [] for b in h.get("blocked", [])])
+
     def _close_needs_person(state: TaskState) -> bool:
-        """full fusiona solo si el plan es de riesgo bajo. El resto espera la aprobación del cierre."""
+        """full fusiona solo si el plan es de riesgo bajo y la tarea está hecha de verdad (ADR 0034). El resto espera la
+        aprobación del cierre. Sin `merge_on_close`, full cierra solo como antes: no toca la rama base."""
         if state["mode"] != "full":
             return True
-        return bool(p.workspace.merge_on_close) and state.get("plan", {}).get("risk") != "low"
+        if not p.workspace.merge_on_close:
+            return False
+        return state.get("plan", {}).get("risk") != "low" or bool(_not_done(state))
+
+    def _close_reason(state: TaskState) -> str:
+        if state["mode"] != "full":
+            return ""
+        nd = _not_done(state)
+        if nd:
+            return ("La fusión automática espera a una persona: la tarea no está hecha de verdad (" + "; ".join(nd)[:1500]
+                    + ").")
+        return "La fusión automática espera a una persona: el plan no es de riesgo bajo."
 
     def _pending_close_adrs(state: TaskState) -> list[str]:
         if not state.get("workdir"):
@@ -600,6 +618,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
                                           "advisory": bool(c.get("advisory"))} for c in state.get("checks", [])],
                               "warnings": _advisory_warnings(state) + [f"trazabilidad: {g}" for g in state.get("trace_gaps", [])]
                               + [f"bloqueado ({h['role']}): {b}" for h in state.get("handoff", []) for b in h["blocked"]],
+                              "reason": _close_reason(state),
                               "review": state["review"]})
         ok, why = _decision_ok(decision, state["diff_hash"])
         if not ok:
@@ -876,6 +895,10 @@ def continue_full(ctx: Ctx, task_id: str, decision: dict) -> dict:
     if not reason:
         raise OrqError("continuar en full exige el motivo (--reason): es lo que queda en el backlog")
     gate = json.loads(row["pending_gate"] or "{}")
+    if gate.get("gate") == "CIERRE":
+        # El cierre de full espera porque la fusión automática no aplica (ADR 0031 y 0034): decide una persona.
+        raise OrqError(f"el GATE-CIERRE de {task_id} no se continúa desde el chat: lo aprueba o rechaza una persona con "
+                       f"`gate approve` o `gate reject`. Motivo: {gate.get('reason') or 'fusión a la rama base'}")
     if not _hash_ok(decision, gate.get("hash", "")):
         raise OrqError(f"el hash {decision.get('hash')!r} no es el del GATE-{gate.get('gate')} pendiente "
                        f"({gate.get('hash', '')[:8]})")

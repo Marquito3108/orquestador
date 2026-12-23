@@ -29,7 +29,8 @@ tenía, sin repetir a los que ya terminaron. Cada reintento rehace solo las zona
 motivo a la vista. Reabrirla, o aprobar un reintento en el GATE-HUMAN, reinicia la huella del fallo y el tope de tiempo
 cuenta desde ese momento. Con `workspace.merge_on_close`, el cierre aprobado fusiona `orq/<tarea>` a la rama base con
 `--no-ff`. En `supervised` esa fusión espera el GATE-CIERRE; en `full` solo es automática si el plan es de riesgo bajo
-(ADR 0031). Una derivada es una tarea con los mismos estados. `orq signals` y `orq task status` dicen cuándo entra en
+y la tarea está hecha de verdad: sin huecos de trazabilidad, con cada id en alcance `verified` y sin nada bloqueado. Si
+no, espera el GATE-CIERRE, y ese gate lo decide una persona (ADR 0031 y 0034). Una derivada es una tarea con los mismos estados. `orq signals` y `orq task status` dicen cuándo entra en
 curso y cuándo termina (`done`, `failed`, `deferred`, `waiting_gate`, `aborted`).
 
 Cada tarea tiene un id corto, `<n>-<título>` (`14-crear-contrasena`), y basta el número para cualquier comando:

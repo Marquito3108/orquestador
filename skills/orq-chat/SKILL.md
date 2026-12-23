@@ -70,6 +70,10 @@ interfaz, y tras aprobarlo escriben por separado el implementador (código), el 
   motivo, decide en una frase por qué se puede seguir, y reanuda con `... gate continue <id> <hash8> --reason "<esa
   frase>"`. El motivo queda en el backlog para atenderlo después y la tarea continúa. Si el mismo motivo vuelve a
   detenerla, no la reanudes otra vez: repórtalo y déjala esperando.
+  El GATE-CIERRE de full es distinto: espera porque la fusión automática a la rama base no aplica (plan de riesgo no
+  bajo, o la tarea no está hecha de verdad: huecos de trazabilidad, ids sin `verified` o algo bloqueado). No lo
+  continúes ni lo apruebes por tu cuenta (`gate continue` lo rechaza): muestra al usuario el motivo, el diff, los
+  avisos y los veredictos por id, y aprueba o rechaza solo con su ok explícito sobre ese gate, como en supervised.
   Un agente que se pasa de su tope continúa solo una vez sobre lo que ya escribió (`se pasó de …s: sigue`); no
   hagas nada. Si aun así queda en `failed`, no crees otra tarea: `... run <id>` reintenta ese paso
   en la misma rama y el mismo worktree, y el motivo queda en el backlog.

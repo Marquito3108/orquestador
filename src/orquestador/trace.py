@@ -189,6 +189,19 @@ def missing_findings(plan: dict, verdicts: dict[str, dict]) -> list[dict]:
     return out
 
 
+def unverified(plan: dict, verdicts: dict[str, dict]) -> list[str]:
+    """Ids en alcance que el revisor no dio por `verified` (partial, missing o sin veredicto): sin eso no hay «hecho = sí»."""
+    out = []
+    for t in plan.get("traces", []):
+        tid = str(t.get("id", "")).upper()
+        if not tid or t.get("how") == "out_of_scope":
+            continue
+        v = (verdicts.get(tid) or {}).get("verdict")
+        if v != "verified":
+            out.append(f"{tid}: {v or 'sin veredicto'}")
+    return out
+
+
 # ---------------------------------------------------------------- reporte de evidencia
 
 def _status(how: str, cited: list[str] | None, verdict: str | None, commands_ok: bool) -> str:
