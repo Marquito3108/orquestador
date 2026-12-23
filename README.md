@@ -58,7 +58,8 @@ SQLite y LangGraph entran con ese `pip install`. No se piden otra vez en el init
 pregunta y, si se acepta, lo baja solo (hace falta internet).
 
 Los datos van en `ORQ_HOME`. Por defecto es `%LOCALAPPDATA%\orq` en Windows y `~/.local/share/orq` en Linux/macOS, e
-incluye perfiles, `orq.db`, checkpoints, worktrees, logs de los agentes y ADR por proyecto.
+incluye perfiles, `orq.db`, checkpoints, worktrees y logs de los agentes. Los ADR de cada proyecto NO van ahí: viven en
+`docs/adr/` de los repos del proyecto y viajan con git (ADR 0026).
 
 ## Uso
 
@@ -97,7 +98,8 @@ orq jira take PROJ-123 --mode supervised
 orq tui                              # panel en vivo (se abre solo en otra terminal)
 orq tui --autostart off              # no abrirlo automáticamente
 orq adr list                         # ADR del diseño del orquestador
-orq adr list --project mi-proyecto   # decisiones del orquestador en ese proyecto
+orq adr list --project mi-proyecto   # ADR del proyecto: dónde están, último número y qué falta por subir
+orq adr migrate --project mi-proyecto # una sola vez: copia al repo los ADR que había en ORQ_HOME/adr/<slug>
 orq graph                            # grafo LangGraph en Mermaid
 orq map --project mi-proyecto        # mapa de código Graphify (bajo ORQ_HOME)
 orq map --project mi-proyecto --query "how does auth reach vacantes"
@@ -146,7 +148,8 @@ Ver `docs/adr/` (ADR propios del orquestador). En resumen:
   orquestador.
 - Los agentes corren aislados de la configuración personal de Claude: sin hooks, MCP ni skills del usuario (ADR 0010).
 - Git solo lo ejecuta el orquestador. Se commitea exactamente lo revisado; los artefactos de build y pruebas se ignoran.
-- Los ADR pertenecen solo al orquestador: no se leen ni se escriben ADR dentro de los proyectos.
+- Los ADR del proyecto viven en `docs/adr/` de sus repos, una serie por proyecto; el orquestador los escribe dentro
+  del diff de la tarea y el cierre los acepta (ADR 0026). Los de diseño del orquestador están en `docs/adr/` de este repo.
 - Lucene indexa docs declarados (ADR 0017); Graphify indexa el mapa de código bajo `ORQ_HOME` (ADR 0018).
 
 ## Pruebas

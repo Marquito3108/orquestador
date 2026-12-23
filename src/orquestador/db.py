@@ -54,6 +54,13 @@ CREATE TABLE IF NOT EXISTS events (
     detail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS events_task ON events(task_id);
+CREATE TABLE IF NOT EXISTS adr_numbers (
+    project TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    task_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (project, number)
+);
 """
 ADDED_TASK_COLUMNS = {"plan": "TEXT", "cost_usd": "REAL NOT NULL DEFAULT 0"}  # plan del chat; gasto acumulado en USD
 TERMINAL = ("done", "deferred", "rejected", "aborted", "failed")
@@ -124,6 +131,16 @@ class Db:
         if mode:
             q += " AND mode = ?"; args.append(mode)
         return self.conn.execute(q + " ORDER BY created_at, id", args).fetchall()
+
+    # ADR (ADR 0026): la serie de un proyecto se reserva aquí para que dos tareas concurrentes no repitan número
+    def reserve_adr_number(self, project: str, task_id: str, floor: int) -> int:
+        """Primer número libre por encima de `floor` (el máximo que ya existe en los repos) y de lo ya reservado."""
+        with self.conn:
+            row = self.conn.execute("SELECT MAX(number) FROM adr_numbers WHERE project = ?", (project,)).fetchone()
+            n = max(int(row[0] or 0), floor) + 1
+            self.conn.execute("INSERT INTO adr_numbers(project, number, task_id, created_at) VALUES (?,?,?,?)",
+                              (project, n, task_id, now()))
+        return n
 
     # backlog
     def add_backlog(self, project: str, task_id: str | None, kind: str, title: str, detail: str = "") -> int:

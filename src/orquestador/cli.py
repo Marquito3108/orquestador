@@ -12,7 +12,9 @@ from rich.console import Console
 from rich.table import Table
 
 from . import profile as prof
-from .adr import AdrStore
+from . import adr as adr_mod
+from . import paths
+from .adr import AdrStore, ProjectAdrs
 from .db import Db
 from .errors import OrqError
 from . import tui
@@ -123,12 +125,14 @@ def parser() -> argparse.ArgumentParser:
     ge.add_argument("hash")
     ge.add_argument("--plan-file", type=Path, required=True)
 
-    a = sub.add_parser("adr", help="ADR del orquestador")
+    a = sub.add_parser("adr", help="ADR: sin --project los de diseño del orquestador; con --project los del proyecto, que "
+                                   "viven en docs/adr de sus repos (ADR 0026)")
     asub = a.add_subparsers(dest="acmd", required=True)
     al = asub.add_parser("list")
-    al.add_argument("--project", help="decisiones del orquestador en ese proyecto (sin él: diseño del orquestador)")
-    an = asub.add_parser("new")
+    al.add_argument("--project", help="ADR del proyecto, leídos de la rama base de cada repo; sin él: diseño del orquestador")
+    an = asub.add_parser("new", help="escribe el ADR en el checkout del usuario (con --project) y lo deja sin commit")
     an.add_argument("--project")
+    an.add_argument("--component", help="con --project: componente-repo donde se guarda (por omisión, el principal)")
     an.add_argument("--title", required=True)
     an.add_argument("--context", required=True)
     an.add_argument("--decision", required=True)
@@ -139,6 +143,11 @@ def parser() -> argparse.ArgumentParser:
     ast.add_argument("number", type=int)
     ast.add_argument("status")
     ast.add_argument("--project")
+    am = asub.add_parser("migrate", help="copia al repo los ADR que un proyecto tenía en ORQ_HOME/adr/<slug> (antes del "
+                                        "ADR 0026); no hace commit")
+    am.add_argument("--project", required=True)
+    am.add_argument("--component", help="componente-repo de destino (por omisión, el principal)")
+    am.add_argument("--from", dest="source", type=Path, help="carpeta de origen (por omisión ORQ_HOME/adr/<slug>)")
 
     sub.add_parser("graph", help="grafo LangGraph en Mermaid")
 
@@ -271,6 +280,8 @@ def _show_profile(p: prof.ProjectProfile) -> None:
                       + (f"; ignore extra: {', '.join(cg.ignore)}" if cg.ignore else "") + ")")
     else:
         console.print("Mapa de código: no")
+    for line in ProjectAdrs(p).describe():
+        console.print(line)
 
 
 NO_AUTOSTART = {"tui", "graph"}
@@ -349,7 +360,7 @@ def _dispatch(args, db: Db) -> int:
     elif args.cmd == "gate":
         return _gate(args, db)
     elif args.cmd == "adr":
-        return _adr(args)
+        return _adr(args, db)
     elif args.cmd == "graph":
         print(mermaid())
     elif args.cmd == "tui":
@@ -503,8 +514,37 @@ def _backlog(args, db: Db) -> int:
     return 0
 
 
-def _adr(args) -> int:
-    store = AdrStore.for_project(args.project) if getattr(args, "project", None) else AdrStore.orchestrator()
+def _adr(args, db: Db) -> int:
+    if not getattr(args, "project", None):
+        return _adr_orchestrator(args)
+    p = prof.load_slug(args.project)
+    index = ProjectAdrs(p)
+    if args.acmd == "list":
+        t = Table("ADR", "Estado", "Repo", "Título")
+        for a in index.list():
+            t.add_row(f"{a.number:04d}", a.status, a.component, a.title)
+        console.print(t)
+        for line in index.describe():
+            console.print(line)
+    elif args.acmd == "new":
+        loc = _adr_location(p, args.component)
+        n = index.next_number(db, task_id=f"cli {getpass.getuser()}")
+        a = AdrStore(loc.root / p.adr.dir, loc.component, f"{loc.rel}/").create(
+            args.title, args.context, args.decision, args.consequences, args.status, supersedes=args.supersedes, number=n)
+        console.print(f"ADR {a.number:04d} creado: {a.path}\nEstá sin commit: revísalo y confírmalo en {loc.name}.")
+    elif args.acmd == "status":
+        a = next((x for x in index.list(from_worktree=True) if x.number == args.number), None)
+        if a is None:
+            raise OrqError(f"no existe el ADR {args.number:04d} en los repos de {p.slug}")
+        a.path.write_text(adr_mod.set_status_text(a.path.read_text(encoding="utf-8"), args.status), encoding="utf-8")
+        console.print(f"ADR {a.number:04d} → {args.status} ({a.path}; sin commit)")
+    elif args.acmd == "migrate":
+        _adr_migrate(p, index, args)
+    return 0
+
+
+def _adr_orchestrator(args) -> int:
+    store = AdrStore.orchestrator()
     if args.acmd == "list":
         t = Table("ADR", "Estado", "Título")
         for a in store.list():
@@ -518,7 +558,49 @@ def _adr(args) -> int:
     elif args.acmd == "status":
         a = store.set_status(args.number, args.status)
         console.print(f"ADR {a.number:04d} → {a.status}")
+    elif args.acmd == "migrate":
+        raise OrqError("`adr migrate` necesita --project")
     return 0
+
+
+def _adr_location(p: prof.ProjectProfile, component: str | None):
+    if not component:
+        return adr_mod.primary_location(p)
+    loc = next((l for l in adr_mod.locations(p) if l.name == component), None)
+    if loc is None:
+        raise OrqError(f"{component!r} no es un componente con repo propio de {p.slug}")
+    return loc
+
+
+def _adr_migrate(p: prof.ProjectProfile, index: ProjectAdrs, args) -> None:
+    """Copia los ADR del almacén viejo al repo. No renumera: si un número ya existe en el repo, lo deja y avisa."""
+    source = args.source or paths.legacy_project_adr_dir(p.slug)
+    legacy = AdrStore(source).list()
+    if not legacy:
+        console.print(f"Nada que migrar en {source}")
+        return
+    loc = _adr_location(p, args.component)
+    dest = loc.root / p.adr.dir
+    dest.mkdir(parents=True, exist_ok=True)
+    existing = {a.number: a for a in index.list(from_worktree=True)}
+    copied, kept, differ = [], [], []
+    for a in legacy:
+        if a.number in existing:
+            have = existing[a.number]
+            (kept if have.status == a.status else differ).append((a, have))
+            continue
+        text = a.path.read_text(encoding="utf-8")
+        if not adr_mod.STATUS_LINE.search(text):
+            text = text.replace("\n", f"\n- Estado: {a.status}\n", 1)
+        (dest / a.path.name).write_text(text, encoding="utf-8")
+        copied.append(a)
+    console.print(f"Copiados a {dest}: {len(copied)}" + (" → " + ", ".join(f"{a.number:04d}" for a in copied) if copied else ""))
+    if kept:
+        console.print(f"Ya estaban en el repo con el mismo estado: {', '.join(f'{a.number:04d}' for a, _ in kept)}")
+    for a, have in differ:
+        console.print(f"[yellow]{a.number:04d}[/] está en {have.component} como {have.status} y en el almacén viejo como "
+                      f"{a.status}: decide a mano (orq adr status {a.number} {a.status} --project {p.slug})")
+    console.print(f"Sin commit: revisa {dest}, confírmalo y súbelo. Después renombra {source} para no volver a leerlo.")
 
 
 if __name__ == "__main__":

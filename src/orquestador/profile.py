@@ -216,6 +216,20 @@ class CodeGraph(_Model):
     ignore: list[str] = []  # patrones extra estilo .graphifyignore (relativos al proyecto)
 
 
+class Adrs(_Model):
+    """ADR del proyecto (ADR 0026): viven en `docs/adr` de cada repo del proyecto y viajan con git."""
+    dir: str = "docs/adr"   # relativo a cada repo-componente (o a la raíz si el proyecto es un solo repo)
+    primary: str = ""       # componente que guarda las decisiones que cruzan componentes (vacío = el primer repo)
+
+    @field_validator("dir")
+    @classmethod
+    def _dir(cls, v: str) -> str:
+        v = v.replace("\\", "/").strip().strip("/")
+        if not v or v.startswith("/") or re.match(r"^[A-Za-z]:", v) or ".." in v.split("/"):
+            raise ValueError(f"adr.dir debe ser una ruta relativa sin '..': {v!r}")
+        return v
+
+
 class ProjectProfile(_Model):
     version: int = 1
     name: str
@@ -235,6 +249,7 @@ class ProjectProfile(_Model):
     workspace: Workspace = Workspace()
     jira: Jira = Jira()
     code_graph: CodeGraph = CodeGraph()
+    adr: Adrs = Adrs()
 
     @field_validator("root")
     @classmethod
@@ -286,6 +301,8 @@ class ProjectProfile(_Model):
                              "de trabajo del usuario)")
         if self.workspace.isolation == "multi_repo" and not any(c.repo for c in self.components):
             raise ValueError("multi_repo requiere al menos un componente marcado como repo")
+        if self.adr.primary and self.adr.primary not in [c.name for c in self.components if c.repo]:
+            raise ValueError(f"adr.primary debe ser un componente con repo propio: {self.adr.primary!r}")
         return self
 
     @property

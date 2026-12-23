@@ -1,7 +1,7 @@
 ﻿"""Grafo de una tarea en LangGraph, persistido en SQLite (un hilo por tarea: thread_id = id de la tarea).
 
   verify     : prepare -> plan -> triage -> finalize                      (solo analiza y propone; nada se escribe)
-  supervised : prepare -> plan -> triage -> gate_plan(persona) -> implement -> tester -> e2e -> devops
+  supervised : prepare -> plan -> triage -> gate_plan(persona) -> isolate -> write_adr -> implement -> tester -> e2e -> devops
                -> checks -> review -> gate_close(persona)
                -> finalize. Reintentos agotados o violación de permisos -> human (persona).
   full       : igual que supervised, pero los gates se aprueban solos. Preguntas, ADR y trabajo fuera de alcance van al
@@ -40,7 +40,7 @@ from langgraph.types import Command, interrupt
 
 from . import code_graph, lucene_index, paths, po, prompts
 from . import workspace as ws
-from .adr import AdrStore
+from .adr import AdrStore, ProjectAdrs, primary_location
 from .db import TERMINAL, Db
 from .errors import OrqError
 from .jira import JiraClient
@@ -182,6 +182,44 @@ def build(ctx: Ctx, checkpointer) -> Any:
         _progress(state["task_id"], f"worktree {where}")
         return wd.to_state()
 
+    def write_adr(state: TaskState) -> dict:
+        """Escribe el ADR del plan DENTRO del worktree, antes de implementar (ADR 0026).
+
+        Así entra al diff: lo ve el revisor, cuenta en `changed` y el GATE-CIERRE lo acepta (ADR 0024). Va al repo que
+        toca la tarea; si toca varios, al componente principal del perfil. El número se reserva en orq.db."""
+        pl, tid = state.get("plan", {}), state["task_id"]
+        adr = pl.get("adr", {})
+        if not (adr.get("needed") and adr.get("title")) or state.get("adr"):
+            return {}
+        wd = _wd(state)
+        target = _adr_target(wd, pl.get("files", []))
+        comp, rel_prefix = target
+        upd: dict = {}
+        if not wd.isolated:
+            upd["baseline"] = state.get("baseline") or ws.snapshot(wd.path)  # in_place: el ADR no es cambio del agente
+        number = ProjectAdrs(p).next_number(db, task_id=tid)
+        store = AdrStore(wd.path / rel_prefix, comp, f"{rel_prefix}/")
+        rec = store.create(adr["title"], adr.get("context", ""), adr.get("decision", ""),
+                           origin=f"tarea {tid} ({state['mode']})", number=number)
+        db.event(tid, "adr", f"{rec.rel} ({rec.status})")
+        _progress(tid, f"ADR {rec.number:04d} escrito en {rec.rel}")
+        if state["mode"] == "full":
+            po.admit(ctx, tid, "decision", f"Revisar ADR {rec.number:04d}: {adr['title']}", rec.rel)
+        upd["adr"] = rec.rel
+        return upd
+
+    def _adr_target(wd: ws.Workdir, files: list[str]) -> tuple[str, str]:
+        """(componente, `<comp>/docs/adr` relativo al worktree) donde va el ADR de esta tarea."""
+        if not wd.isolated:  # in_place: se escribe en la carpeta del proyecto, como todo lo demás de la tarea
+            return (".", p.adr.dir)
+        if len(wd.repos) == 1:
+            r = wd.repos[0]
+            return (r.rel, p.adr.dir if r.rel == "." else f"{r.rel}/{p.adr.dir}")
+        primary = primary_location(p).component
+        touched = [r.rel for r in wd.repos]
+        comp = primary if primary in touched else touched[0]
+        return (comp, p.adr.dir if comp == "." else f"{comp}/{p.adr.dir}")
+
     def explore(state: TaskState) -> dict:
         """Lee el proyecto una vez. Un plan dado desde el chat no lo necesita, y un revise reutiliza el contexto."""
         if state.get("given_plan") or state.get("dossier"):
@@ -235,14 +273,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
         for q in pl.get("questions", []):
             if q not in asked:
                 po.admit(ctx, tid, "question", q, "Supuestos aplicados: " + "; ".join(pl.get("assumptions", [])))
-        upd: dict = {"critical": crit}
-        adr = pl.get("adr", {})
-        if adr.get("needed") and adr.get("title") and not state.get("adr"):
-            rec = AdrStore.for_project(p.slug).create(adr["title"], adr.get("context", ""), adr.get("decision", ""),
-                                                      origin=f"tarea {tid} (full)")
-            po.admit(ctx, tid, "decision", f"Revisar ADR {rec.number:04d}: {adr['title']}", str(rec.path))
-            upd["adr"] = str(rec.path)
-        return upd
+        return {"critical": crit}
 
     def gate_plan(state: TaskState) -> dict:
         crit = state.get("critical", [])
@@ -307,7 +338,8 @@ def build(ctx: Ctx, checkpointer) -> Any:
                     _progress(state["task_id"], "quitó " + ", ".join(removed))
                 changed = ws.changed_files(wd, baseline, p.workspace.ignore)
                 upd["changed"] = changed
-                upd["violations"] = violations + check_changes(p.permissions, changed)
+                mine = state.get("adr")
+                upd["violations"] = violations + check_changes(p.permissions, [f for f in changed if f != mine])
             return upd
         node.__name__ = "implement" if role == "implementer" else role
         return node
@@ -405,7 +437,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
     def _pending_close_adrs(state: TaskState) -> list[str]:
         if not state.get("workdir"):
             return []
-        return ws.pending_adrs(_wd(state), state.get("changed", []))
+        return ws.pending_adrs(_wd(state), state.get("changed", []), p.adr.dir)
 
     def gate_close(state: TaskState) -> dict:
         if state["mode"] == "full" and not _close_needs_person(state):
@@ -432,10 +464,10 @@ def build(ctx: Ctx, checkpointer) -> Any:
         tid, mode, pl = state["task_id"], state["mode"], state.get("plan", {})
         upd: dict = {"status": "done"}
         adr = pl.get("adr", {})
-        if adr.get("needed") and adr.get("title") and not state.get("adr"):
-            rec = AdrStore.for_project(p.slug).create(adr["title"], adr.get("context", ""), adr.get("decision", ""),
-                                                      origin=f"tarea {tid} ({mode})")
-            upd["adr"] = str(rec.path)
+        if mode == "verify" and adr.get("needed") and adr.get("title"):
+            # verify no escribe nada: la decisión propuesta queda en el backlog, con su texto, para decidirla
+            po.admit(ctx, tid, "decision", f"ADR propuesto (verify): {adr['title']}",
+                     f"## Contexto\n{adr.get('context', '')}\n\n## Decisión\n{adr.get('decision', '')}")
         upd["spawned"] = _followups(state, pl.get("followups", []))
         if mode == "verify":
             upd["detail"] = "propuesta lista (verify: no se modificó nada)"
@@ -448,7 +480,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
             po.admit(ctx, tid, "decision", f"Revisar a mano {len(clipped)} archivo(s) demasiado grandes",
                            "\n".join(clipped))
         changed = list(state.get("changed") or [])
-        accepted = ws.accept_adrs(wd, state.get("accept_adr") or [], changed) if wd.isolated else []
+        accepted = ws.accept_adrs(wd, state.get("accept_adr") or [], changed, p.adr.dir) if wd.isolated else []
         if accepted:
             changed = list(dict.fromkeys([*changed, *accepted]))
             upd["changed"] = changed
@@ -566,7 +598,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
     g = StateGraph(TaskState)
     for name, fn in (("prepare", prepare), ("explore", explore), ("plan", plan), ("ux", ux), ("triage", triage),
                      ("gate_plan", gate_plan),
-                     ("isolate", isolate), ("implement", _write("implementer")), ("tester", _write("tester")),
+                     ("isolate", isolate), ("write_adr", write_adr), ("implement", _write("implementer")), ("tester", _write("tester")),
                      ("e2e", _write("e2e")), ("devops", _write("devops")),
                      ("checks", checks), ("retry_checks", retry_checks), ("review", review),
                      ("retry_review", retry_review), ("escalate", escalate), ("human", human), ("defer", defer),
@@ -579,7 +611,8 @@ def build(ctx: Ctx, checkpointer) -> Any:
     g.add_edge("ux", "triage")
     g.add_conditional_edges("triage", after_triage, ["finalize", "gate_plan"])
     g.add_conditional_edges("gate_plan", after_gate_plan, ["plan", "isolate", END])
-    g.add_edge("isolate", "implement")
+    g.add_edge("isolate", "write_adr")
+    g.add_edge("write_adr", "implement")
     g.add_edge("implement", "tester")
     g.add_edge("tester", "e2e")
     g.add_edge("e2e", "devops")

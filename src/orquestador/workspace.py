@@ -15,6 +15,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from . import adr as adr_mod
 from . import paths
 from .detect import SKIP_DIRS
 from .errors import OrqError
@@ -307,36 +308,32 @@ def commit(wd: Workdir, message: str, files: list[str]) -> list[dict]:
     return out
 
 
-_ADR_STATUS = re.compile(r"^(Estado:\s*)(\S+)\s*$", re.M)
-
-
-def pending_adrs(wd: Workdir, changed: list[str]) -> list[str]:
-    """ADR del proyecto que esta tarea tocó y que todavía no están aceptados."""
+def pending_adrs(wd: Workdir, changed: list[str], adr_dir: str = "docs/adr") -> list[str]:
+    """ADR del proyecto que esta tarea tocó y que todavía no están aceptados (en cualquier repo del worktree)."""
     found = []
     for rel in changed:
         norm = rel.replace("\\", "/")
-        if "/docs/adr/" not in f"/{norm}" or not norm.endswith(".md"):
+        if f"/{adr_dir}/" not in f"/{norm}" or not norm.endswith(".md") or not adr_mod.NAME.match(norm.rsplit("/", 1)[-1]):
             continue
         path = wd.path / norm
         if not path.is_file():
             continue
-        match = _ADR_STATUS.search(path.read_text(encoding="utf-8"))
-        if match and match.group(2) != "aceptado":
+        _, status, _ = adr_mod.parse(path.read_text(encoding="utf-8", errors="replace"))
+        if status != "aceptado":
             found.append(norm)
     return found
 
 
-def accept_adrs(wd: Workdir, rels: list[str], changed: list[str]) -> list[str]:
+def accept_adrs(wd: Workdir, rels: list[str], changed: list[str], adr_dir: str = "docs/adr") -> list[str]:
     """Pasa a aceptado solo los ADR que el cierre nombró y que esta tarea cambió."""
-    allowed = set(pending_adrs(wd, changed))
+    allowed = set(pending_adrs(wd, changed, adr_dir))
     done = []
     for rel in rels:
         norm = rel.replace("\\", "/")
         if norm not in allowed:
             raise OrqError(f"el cierre no puede aceptar {norm}: no es un ADR pendiente de esta tarea")
         path = wd.path / norm
-        text = path.read_text(encoding="utf-8")
-        path.write_text(_ADR_STATUS.sub(r"\1aceptado", text, count=1), encoding="utf-8")
+        path.write_text(adr_mod.set_status_text(path.read_text(encoding="utf-8"), "aceptado"), encoding="utf-8")
         done.append(norm)
     return done
 

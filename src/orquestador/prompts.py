@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from .adr import AdrStore
+from .adr import ProjectAdrs
 from .permissions import agent_commands, commands_for, scope_command
 from .profile import ARCHITECTURES, ProjectProfile
 
@@ -127,11 +127,14 @@ def project_context(profile: ProjectProfile, commands: list[str] | None = None, 
               f"- Comandos permitidos: {', '.join(f'`{c}`' for c in (agent_commands(p) if commands is None else commands)) or 'ninguno'}"
               + (" (admiten argumentos extra)" if perms.command_prefixes else " (exactos)"),
               f"- Red: {'sí' if perms.network else 'no'}. Git: solo el orquestador."]
-    adrs = AdrStore.for_project(p.slug).summary()
-    lines += ["\n## Decisiones registradas (ADR del orquestador para este proyecto)",
+    index = ProjectAdrs(p)
+    adrs = index.summary()
+    where = ", ".join(f"`{loc.rel}`" for loc in index.locations)
+    lines += [f"\n## Decisiones registradas (ADR del proyecto, en {where})",
               adrs or "(ninguna todavía)",
-              "Los únicos ADR válidos son los de esta lista. No tomes como decisiones vigentes los ADR o documentos de "
-              "decisión que encuentres dentro del repositorio."]
+              "Los ADR vigentes son los de esta lista; están en esas carpetas y puedes leerlos. Cualquier otro documento "
+              "de decisión del repositorio solo cuenta si aparece en las convenciones de abajo. No crees ni edites ADR: "
+              "si el plan toma una decisión de arquitectura, va en `adr` y el orquestador la escribe."]
     conv = _conventions(profile)
     if conv:
         lines += ["\n## Convenciones del proyecto", conv]

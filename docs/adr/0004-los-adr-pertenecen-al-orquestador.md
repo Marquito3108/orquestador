@@ -1,6 +1,7 @@
 # 0004. Los ADR pertenecen solo al orquestador
 
-- Estado: aceptado
+- Estado: sustituido
+- Sustituido por: 0026
 - Fecha: 2026-12-07
 - Origen: manual
 
