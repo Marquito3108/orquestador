@@ -17,6 +17,7 @@ from .db import Db
 from .errors import OrqError
 from . import tui
 from .graph import Ctx, autopilot, continue_full, mermaid, resume, start
+from . import workspace as ws
 from .init import DefaultsAsker, RichAsker, run_init
 from . import code_graph, lucene_index
 from .intake import take
@@ -67,7 +68,7 @@ def parser() -> argparse.ArgumentParser:
     te.add_argument("task_id")
     ts = tsub.add_parser("status", help="estado y último aviso de una tarea; sale enseguida")
     ts.add_argument("task_id")
-    tc = tsub.add_parser("cancel", help="marca la tarea como aborted: run y gate ya no la reanudan")
+    tc = tsub.add_parser("cancel", help="marca la tarea como aborted, retira su worktree y ya no la reanuda")
     tc.add_argument("task_id")
     tc.add_argument("--reason", required=True)
 
@@ -409,8 +410,16 @@ def _task(args, db: Db) -> int:
         for child in db.children(args.task_id):
             print(f"DERIVADA {child['id']} {child['status']} {child['title']}", flush=True)
     elif args.tcmd == "cancel":
+        before = db.task(args.task_id)["status"]
         db.cancel(args.task_id, args.reason)
         console.print(f"Tarea [bold]{args.task_id}[/] cancelada. run y gate ya no la reanudan.")
+        if before == "running":
+            console.print("El worktree se queda: esa corrida todavía lo está usando.")
+        else:
+            row = db.task(args.task_id)
+            profile = prof.load_slug(row["project"])
+            if ws.retire(profile, args.task_id):
+                console.print("Worktree retirado.")
     return 0
 
 

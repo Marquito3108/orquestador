@@ -8,6 +8,8 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shutil
+import stat
 import subprocess
 import time
 from dataclasses import asdict, dataclass, field
@@ -23,6 +25,7 @@ REVIEW_BATCH_CHARS = 150_000   # contexto de diff por llamada al revisor
 FILE_DIFF_CHARS = 120_000      # un solo archivo mayor que esto se revisa recortado y se reporta
 PATHS_PER_CALL = 60            # rutas por invocación de git
 LINKED_DEP_DIRS = ("node_modules",)
+_REPARSE = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT: junction o symlink de directorio en Windows
 
 
 def git(cwd: Path, *args: str, check: bool = True) -> str:
@@ -419,6 +422,102 @@ def merge_close(profile: ProjectProfile, wd: Workdir, task_id: str, title: str) 
             os.close(fd)
             lock.unlink(missing_ok=True)
     return merged
+
+
+def task_worktree(slug: str, task_id: str) -> Path:
+    if not task_id or task_id in (".", "..") or "/" in task_id or "\\" in task_id:
+        raise OrqError(f"id de tarea inválido para el worktree: {task_id}")
+    return paths.worktrees_dir(slug) / task_id
+
+
+def _is_link(path: Path) -> bool:
+    """Symlink o junction. Hay que mirarlo con lstat: seguir el enlace borraría el destino."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    return bool(getattr(st, "st_file_attributes", 0) & _REPARSE)
+
+
+def _drop_link(path: Path) -> None:
+    """Quita el enlace y deja intacto el directorio al que apunta."""
+    if os.name == "nt":
+        os.rmdir(path)
+        return
+    try:
+        path.unlink()
+    except OSError:
+        os.rmdir(path)
+
+
+def unlink_links(root: Path) -> None:
+    """Suelta junctions y symlinks antes de borrar. No entra en ellos."""
+    if not root.exists() and not _is_link(root):
+        return
+    if _is_link(root):
+        _drop_link(root)
+        return
+    for cur, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        kept = []
+        for name in dirs:
+            path = Path(cur) / name
+            if _is_link(path):
+                _drop_link(path)
+            else:
+                kept.append(name)
+        dirs[:] = kept
+        for name in files:
+            path = Path(cur) / name
+            if _is_link(path):
+                _drop_link(path)
+
+
+def _discover(profile: ProjectProfile, dest: Path) -> Workdir:
+    if (dest / ".git").exists():
+        return Workdir(dest, [Repo(".", str(profile.root_path), "")])
+    repos = []
+    for comp in profile.components:
+        if comp.repo and (dest / comp.path / ".git").exists():
+            repos.append(Repo(comp.path, str(profile.root_path / comp.path), ""))
+    return Workdir(dest, repos)
+
+
+def retire(profile: ProjectProfile, task_id: str, wd: Workdir | None = None) -> bool:
+    """Quita el checkout de una tarea que ya no se va a reanudar. La rama `orq/<tarea>` se conserva.
+
+    Primero suelta los enlaces a `node_modules` del checkout principal. `git worktree remove` no debe
+    seguir una junction: en Windows eso borraría las dependencias del proyecto.
+    """
+    dest = task_worktree(profile.slug, task_id)
+    if not dest.exists():
+        return False
+    home = paths.worktrees_dir(profile.slug).resolve()
+    if dest.resolve().parent != home or dest.resolve().name != task_id:
+        raise OrqError(f"el worktree {dest} no está en la carpeta de la tarea")
+    if wd is None or not wd.isolated:
+        wd = _discover(profile, dest)
+    if not wd.repos:
+        raise OrqError(f"no encontré el repo del worktree {dest}")
+    unlink_links(dest)
+    for repo in wd.repos:
+        target = dest if repo.rel == "." else dest / repo.rel
+        source = Path(repo.source)
+        if not source.is_dir():
+            raise OrqError(f"el repo original no está: {source}")
+        if target.exists():
+            proc = subprocess.run(["git", "worktree", "remove", "--force", str(target)], cwd=source,
+                                  capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if proc.returncode != 0 and target.exists():
+                raise OrqError(f"no se pudo retirar {target}: {proc.stderr.strip() or proc.stdout.strip()}")
+        git(source, "worktree", "prune", check=False)
+    if dest.exists():
+        unlink_links(dest)
+        if dest.resolve().parent != home:
+            raise OrqError(f"el worktree {dest} salió de su carpeta al retirarlo")
+        shutil.rmtree(dest)
+    return True
 
 
 def push(wd: Workdir, remote: str, commits: list[dict]) -> list[str]:

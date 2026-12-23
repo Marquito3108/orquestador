@@ -70,7 +70,8 @@ interfaz, y tras aprobarlo escriben por separado el implementador (código), el 
   frase>"`. El motivo queda en el backlog para atenderlo después y la tarea continúa. Si el mismo motivo vuelve a
   detenerla, no la reanudes otra vez: repórtalo y déjala esperando.
   Si queda en `failed` porque un agente se pasó de tiempo, no crees otra tarea: `... run <id>` reintenta ese paso
-  en la misma rama y el mismo worktree, y el motivo queda en el backlog.
+  en la misma rama y el mismo worktree, y el motivo queda en el backlog. Una tarea `done` o cancelada ya no tiene
+  worktree: el orquestador lo retira al terminar y deja la rama.
   Al terminar reporta tareas hechas (rama, commit y si se subió), las derivadas, las `deferred` y el backlog abierto.
   Las tareas derivadas siguen corriendo solas. Para no perder el hilo, no esperes a que acabe la cadena: consulta
   `... signals --project <p>` (sale enseguida). Cada línea `DERIVADA <id> creada` o `DERIVADA <id> en curso` es el
@@ -85,4 +86,4 @@ interfaz, y tras aprobarlo escriben por separado el implementador (código), el 
 - Nunca escribas tokens ni contraseñas en tareas, comentarios de Jira o mensajes. El token de Jira vive solo en su
   variable de entorno.
 - Publicar (push) lo hace el orquestador según el perfil; tú no corres git en los proyectos.
-- Para detener una tarea usa `... task cancel <id> --reason "..."`. No edites `orq.db` a mano. Una tarea `aborted` no sigue con `run` ni con `gate`.
+- Para detener una tarea usa `... task cancel <id> --reason "..."`. No edites `orq.db` a mano. Una tarea `aborted` no sigue con `run` ni con `gate`. Si no estaba en curso, cancelar retira su worktree.

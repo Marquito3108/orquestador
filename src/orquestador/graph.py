@@ -623,7 +623,33 @@ def _sync(ctx: Ctx, graph, task_id: str) -> dict:
         ctx.db.set_cost(task_id, values["cost_usd"])
     ctx.db.set_status(task_id, status, values.get("detail", ""))
     _announce_child(ctx, task_id, status)
+    if status in ("done", "aborted"):
+        note = _release_worktree(ctx, task_id, values)
+        if note:
+            detail = values.get("detail", "")
+            detail = f"{detail} · {note}" if detail else note
+            values = {**values, "detail": detail}
+            ctx.db.set_status(task_id, status, detail)
     return {"status": status, "gate": None, "values": values}
+
+
+def _release_worktree(ctx: Ctx, task_id: str, values: dict) -> str:
+    """done y aborted ya no se reanudan. failed, deferred, rejected y waiting_gate conservan el checkout."""
+    if not values.get("workdir") or not values.get("repos"):
+        return ""
+    wd = ws.Workdir.from_state(values)
+    expected = paths.worktrees_dir(ctx.profile.slug) / task_id
+    try:
+        if Path(values["workdir"]).resolve() != expected.resolve():
+            return ""
+        if ws.retire(ctx.profile, task_id, wd):
+            if ctx.progress:
+                ctx.progress(task_id, "worktree retirado")
+            return "worktree retirado"
+    except OrqError as e:
+        ctx.db.event(task_id, "retire", str(e))
+        return f"el worktree sigue en {expected}: {e}"
+    return ""
 
 
 def _invoke(ctx: Ctx, task_id: str, payload: Any) -> dict:
