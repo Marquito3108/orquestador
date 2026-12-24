@@ -21,7 +21,8 @@ Los modos no cambian. Cambia quién hace cada tramo:
 - Tras el gate, escriben por zona según la ruta del plan: **implementer** (código), **tester** (pruebas), **e2e** y
   **devops** (Docker, CI, Terraform, k8s). Cada uno recibe solo sus archivos. Si cambia una ruta de otra zona, es una
   violación: en `full` es crítica y en `supervised` va a intervención humana.
-- El orquestador corre build, test y lint. **reviewer** (Sonnet) juzga el diff.
+- El orquestador corre build, test y lint. **reviewer** (Sonnet) juzga el diff. Si lo aprueba, **security** (Sonnet)
+  revisa el mismo diff por riesgos de construcción (ADR 0038).
 - `verify` recorre explorer, planner y ux, y termina: no escribe.
 
 ## Consecuencias

@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Lanzador del orquestador en macOS y Linux. En Windows se usa orq.cmd.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+export PYTHONUNBUFFERED=1
+exec "$ROOT/.venv/bin/python" -m orquestador "$@"

@@ -1,8 +1,8 @@
 ﻿"""Grafo de una tarea en LangGraph, persistido en SQLite (un hilo por tarea: thread_id = id de la tarea).
 
   verify     : prepare -> plan -> triage -> finalize                      (solo analiza y propone; nada se escribe)
-  supervised : prepare -> plan -> triage -> gate_plan(persona) -> implement -> tester -> e2e -> devops
-               -> checks -> review -> gate_close(persona)
+  supervised : prepare -> plan -> triage -> gate_plan(persona) -> isolate -> write_adr -> implement -> tester -> e2e -> devops
+               -> checks -> review -> security -> gate_close(persona)
                -> finalize. Reintentos agotados o violación de permisos -> human (persona).
   full       : igual que supervised, pero los gates se aprueban solos. Preguntas, ADR y trabajo fuera de alcance van al
                backlog sin detenerse; reintentos agotados -> defer (backlog, la tarea queda `deferred`).
@@ -42,7 +42,7 @@ from langgraph.types import Command, interrupt
 from . import code_graph, lessons, lucene_index, paths, po, prompts
 from . import trace as tr
 from . import workspace as ws
-from .adr import AdrStore
+from .adr import AdrStore, ProjectAdrs, clean_title, primary_location
 from .db import TERMINAL, Db
 from .errors import AgentTimeout, OrqError
 from .jira import JiraClient
@@ -88,6 +88,7 @@ class TaskState(TypedDict, total=False):
     violations: list[str]
     checks: list[dict]
     review: dict
+    security: dict
     diff_hash: str
     feedback: str
     retries: int
@@ -211,7 +212,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
     def call(state: TaskState, role: str, prompt: str, schema: dict) -> tuple[dict, float]:
         tid, limit = state["task_id"], p.models.timeout_for(role)
         writes = role in WRITERS
-        lap = f"vuelta {state.get('retries', 0) + 1}/{p.gates.max_retries + 1}, " if writes or role == "reviewer" else ""
+        lap = f"vuelta {state.get('retries', 0) + 1}/{p.gates.max_retries + 1}, " if writes or role in ("reviewer", "security") else ""
         _progress(tid, f"{role} empieza ({lap}tope {limit}s)")
         prompt = lucene_index.attach(p, state.get("requirement", ""), prompt)
         if role == "explorer":
@@ -256,6 +257,45 @@ def build(ctx: Ctx, checkpointer) -> Any:
         db.event(state["task_id"], "isolate", f"{wd.path} ({where})")
         _progress(state["task_id"], f"worktree {where}")
         return wd.to_state()
+
+    def write_adr(state: TaskState) -> dict:
+        """Escribe el ADR del plan DENTRO del worktree, antes de implementar (ADR 0036).
+
+        Así entra al diff: lo ve el revisor, cuenta en `changed` y el GATE-CIERRE lo acepta (ADR 0031). Va al repo que
+        toca la tarea; si toca varios, al componente principal del perfil. El número se reserva en orq.db."""
+        pl, tid = state.get("plan", {}), state["task_id"]
+        adr = pl.get("adr", {})
+        if not (adr.get("needed") and adr.get("title")) or state.get("adr"):
+            return {}
+        wd = _wd(state)
+        target = _adr_target(wd, pl.get("files", []))
+        comp, rel_prefix = target
+        upd: dict = {}
+        if not wd.isolated:
+            upd["baseline"] = state.get("baseline") or ws.snapshot(wd.path)  # in_place: el ADR no es cambio del agente
+        number = ProjectAdrs(p).next_number(db, task_id=tid)
+        store = AdrStore(wd.path / rel_prefix, comp, f"{rel_prefix}/")
+        title = clean_title(adr["title"])
+        rec = store.create(title, adr.get("context", ""), adr.get("decision", ""), adr.get("consequences", ""),
+                           origin=f"tarea {tid} ({state['mode']})", number=number)
+        db.event(tid, "adr", f"{rec.rel} ({rec.status})")
+        _progress(tid, f"ADR {rec.number:04d} escrito en {rec.rel}")
+        if state["mode"] == "full":
+            po.admit(ctx, tid, "decision", f"Revisar ADR {rec.number:04d}: {title}", rec.rel)
+        upd["adr"] = rec.rel
+        return upd
+
+    def _adr_target(wd: ws.Workdir, files: list[str]) -> tuple[str, str]:
+        """(componente, `<comp>/docs/adr` relativo al worktree) donde va el ADR de esta tarea."""
+        if not wd.isolated:  # in_place: se escribe en la carpeta del proyecto, como todo lo demás de la tarea
+            return (".", p.adr.dir)
+        if len(wd.repos) == 1:
+            r = wd.repos[0]
+            return (r.rel, p.adr.dir if r.rel == "." else f"{r.rel}/{p.adr.dir}")
+        primary = primary_location(p).component
+        touched = [r.rel for r in wd.repos]
+        comp = primary if primary in touched else touched[0]
+        return (comp, p.adr.dir if comp == "." else f"{comp}/{p.adr.dir}")
 
     def explore(state: TaskState) -> dict:
         """Lee el proyecto una vez. Un plan dado desde el chat no lo necesita, y un revise reutiliza el contexto."""
@@ -329,14 +369,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
             title = f"{po.OUT_OF_SCOPE}{t['id']}"
             if title not in asked:
                 po.admit(ctx, tid, "question", title, t.get("detail", ""))
-        upd: dict = {"critical": crit}
-        adr = pl.get("adr", {})
-        if adr.get("needed") and adr.get("title") and not state.get("adr"):
-            rec = AdrStore.for_project(p.slug).create(adr["title"], adr.get("context", ""), adr.get("decision", ""),
-                                                      origin=f"tarea {tid} (full)")
-            po.admit(ctx, tid, "decision", f"Revisar ADR {rec.number:04d}: {adr['title']}", str(rec.path))
-            upd["adr"] = str(rec.path)
-        return upd
+        return {"critical": crit}
 
     def gate_plan(state: TaskState) -> dict:
         crit = state.get("critical", [])
@@ -431,7 +464,8 @@ def build(ctx: Ctx, checkpointer) -> Any:
                                      "Un agente no pudo hacerlo en su zona; la tarea siguió.")
                 changed = ws.changed_files(wd, baseline, p.workspace.ignore)
                 upd["changed"] = changed
-                upd["violations"] = violations + check_changes(p.permissions, changed)
+                mine = state.get("adr")
+                upd["violations"] = violations + check_changes(p.permissions, [f for f in changed if f != mine])
             return upd
         node.__name__ = "implement" if role == "implementer" else role
         return node
@@ -522,6 +556,35 @@ def build(ctx: Ctx, checkpointer) -> Any:
         roles = roles_for_findings(serious, state.get("plan", {})) if serious else None
         return _next_retry(state, state.get("feedback", ""), "revisión no aprobada", roles)
 
+    def security(state: TaskState) -> dict:
+        """Revisa el diff por riesgos de construcción. Mismo esquema y mismas partes que el revisor."""
+        diffs = ws.file_diffs(_wd(state), state.get("changed", []))
+        batches, clipped = ws.review_batches(diffs)
+        cost, approved, findings, summaries = state.get("cost_usd", 0.0), True, [], []
+        for i, b in enumerate(batches or [{"files": [], "text": ""}], 1):
+            sub = {**state, "cost_usd": cost}
+            out, cost = call(sub, "security",
+                             prompts.security_prompt(state["requirement"], state["plan"], b["text"], state.get("checks", []),
+                                                     part=(i, max(len(batches), 1)), part_files=b["files"],
+                                                     all_files=state.get("changed", []), clipped=clipped),
+                             prompts.REVIEW_SCHEMA)
+            approved = approved and bool(out.get("approved"))
+            findings += out.get("findings", [])
+            summaries.append(out.get("summary", ""))
+        serious = [f for f in findings if f.get("severity") in ("blocker", "major")]
+        ok = approved and not serious
+        fb = "" if ok else ("\n".join(f"- [{f['severity']}] {f['file']}: {f['message']}" for f in serious)
+                            or " ".join(summaries))
+        verdict = {"approved": approved, "ok": ok, "summary": " | ".join(s for s in summaries if s), "findings": findings,
+                   "parts": len(batches), "files": len(diffs), "clipped": clipped}
+        return {"security": verdict, "feedback": fb, "cost_usd": cost}
+
+    def retry_security(state: TaskState) -> dict:
+        """Igual que la revisión: rehace solo las zonas señaladas y corta si el mismo fallo se repite (ADR 0039)."""
+        serious = [f for f in state.get("security", {}).get("findings", []) if f.get("severity") in ("blocker", "major")]
+        roles = roles_for_findings(serious, state.get("plan", {})) if serious else None
+        return _next_retry(state, state.get("feedback", ""), "seguridad no aprobada", roles)
+
     def escalate(state: TaskState) -> dict:
         """full: una violación de permisos es crítica. Se registra (una sola vez) antes de esperar a la persona."""
         for v in state.get("violations", []):
@@ -605,11 +668,11 @@ def build(ctx: Ctx, checkpointer) -> Any:
     def _pending_close_adrs(state: TaskState) -> list[str]:
         if not state.get("workdir"):
             return []
-        return ws.pending_adrs(_wd(state), state.get("changed", []))
+        return ws.pending_adrs(_wd(state), state.get("changed", []), p.adr.dir)
 
     def gate_close(state: TaskState) -> dict:
         if state["mode"] == "full" and not _close_needs_person(state):
-            return {"detail": "GATE-CIERRE aprobado por el orquestador (full: comandos y revisión en verde)",
+            return {"detail": "GATE-CIERRE aprobado por el orquestador (full: comandos, revisión y seguridad en verde)",
                     "accept_adr": []}
         decision = interrupt({"gate": "CIERRE", "hash": state["diff_hash"], "changed": state.get("changed", []),
                               "push": _will_push(state["mode"]), "merge": _will_merge(state),
@@ -619,7 +682,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
                               "warnings": _advisory_warnings(state) + [f"trazabilidad: {g}" for g in state.get("trace_gaps", [])]
                               + [f"bloqueado ({h['role']}): {b}" for h in state.get("handoff", []) for b in h["blocked"]],
                               "reason": _close_reason(state),
-                              "review": state["review"]})
+                              "review": state["review"], "security": state.get("security")})
         ok, why = _decision_ok(decision, state["diff_hash"])
         if not ok:
             return {"status": "rejected", "detail": f"GATE-CIERRE: {why}"}
@@ -636,10 +699,11 @@ def build(ctx: Ctx, checkpointer) -> Any:
         tid, mode, pl = state["task_id"], state["mode"], state.get("plan", {})
         upd: dict = {"status": "done"}
         adr = pl.get("adr", {})
-        if adr.get("needed") and adr.get("title") and not state.get("adr"):
-            rec = AdrStore.for_project(p.slug).create(adr["title"], adr.get("context", ""), adr.get("decision", ""),
-                                                      origin=f"tarea {tid} ({mode})")
-            upd["adr"] = str(rec.path)
+        if mode == "verify" and adr.get("needed") and adr.get("title"):
+            # verify no escribe nada: la decisión propuesta queda en el backlog, con su texto, para decidirla
+            po.admit(ctx, tid, "decision", f"ADR propuesto (verify): {clean_title(adr['title'])}",
+                     f"## Contexto\n{adr.get('context', '')}\n\n## Decisión\n{adr.get('decision', '')}\n\n"
+                     f"## Consecuencias\n{adr.get('consequences', '')}")
         upd["spawned"] = _followups(state, pl.get("followups", []))
         if mode == "verify":
             upd["detail"] = "propuesta lista (verify: no se modificó nada)"
@@ -658,7 +722,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
                              c.get("tail", "")[-3000:])
         upd["evidence"] = _evidence(state, "done")
         changed = list(state.get("changed") or [])
-        accepted = ws.accept_adrs(wd, state.get("accept_adr") or [], changed) if wd.isolated else []
+        accepted = ws.accept_adrs(wd, state.get("accept_adr") or [], changed, p.adr.dir) if wd.isolated else []
         if accepted:
             changed = list(dict.fromkeys([*changed, *accepted]))
             upd["changed"] = changed
@@ -679,7 +743,10 @@ def build(ctx: Ctx, checkpointer) -> Any:
                              else "sin cambios que confirmar")
         else:
             upd["detail"] = "cambio aplicado en la copia de trabajo"
-        _jira_report(state, f"[orq] Tarea terminada ({mode}): {upd['detail']}.\n{state.get('review', {}).get('summary', '')}",
+        review_txt = state.get("review", {}).get("summary", "")
+        sec_txt = state.get("security", {}).get("summary", "")
+        _jira_report(state, f"[orq] Tarea terminada ({mode}): {upd['detail']}.\n{review_txt}"
+                     + (f"\nSeguridad: {sec_txt}" if sec_txt else ""),
                      transition=True)
         return upd
 
@@ -769,7 +836,10 @@ def build(ctx: Ctx, checkpointer) -> Any:
         return "defer" if state["mode"] == "full" else "human"
 
     def after_review(state: TaskState) -> str:
-        return "gate_close" if state["review"]["ok"] else "retry_review"
+        return "security" if state["review"]["ok"] else "retry_review"
+
+    def after_security(state: TaskState) -> str:
+        return "gate_close" if state["security"]["ok"] else "retry_security"
 
     def after_human(state: TaskState) -> str:
         return END if state.get("status") == "aborted" else "implement"
@@ -780,10 +850,11 @@ def build(ctx: Ctx, checkpointer) -> Any:
     g = StateGraph(TaskState)
     for name, fn in (("prepare", prepare), ("explore", explore), ("plan", plan), ("ux", ux), ("triage", triage),
                      ("gate_plan", gate_plan),
-                     ("isolate", isolate), ("implement", _write("implementer")), ("tester", _write("tester")),
+                     ("isolate", isolate), ("write_adr", write_adr), ("implement", _write("implementer")), ("tester", _write("tester")),
                      ("e2e", _write("e2e")), ("devops", _write("devops")),
                      ("checks", checks), ("retry_checks", retry_checks), ("review", review),
-                     ("retry_review", retry_review), ("escalate", escalate), ("human", human), ("defer", defer),
+                     ("retry_review", retry_review), ("security", security), ("retry_security", retry_security),
+                     ("escalate", escalate), ("human", human), ("defer", defer),
                      ("gate_close", gate_close), ("finalize", finalize)):
         g.add_node(name, fn)
     g.add_edge(START, "prepare")
@@ -793,15 +864,18 @@ def build(ctx: Ctx, checkpointer) -> Any:
     g.add_edge("ux", "triage")
     g.add_conditional_edges("triage", after_triage, ["finalize", "gate_plan"])
     g.add_conditional_edges("gate_plan", after_gate_plan, ["plan", "isolate", END])
-    g.add_edge("isolate", "implement")
+    g.add_edge("isolate", "write_adr")
+    g.add_edge("write_adr", "implement")
     g.add_edge("implement", "tester")
     g.add_edge("tester", "e2e")
     g.add_edge("e2e", "devops")
     g.add_conditional_edges("devops", after_writers, ["escalate", "human", "checks"])
     g.add_conditional_edges("checks", after_checks, ["review", "retry_checks"])
     g.add_conditional_edges("retry_checks", after_retry, ["implement", "human", "defer"])
-    g.add_conditional_edges("review", after_review, ["gate_close", "retry_review"])
+    g.add_conditional_edges("review", after_review, ["security", "retry_review"])
     g.add_conditional_edges("retry_review", after_retry, ["implement", "human", "defer"])
+    g.add_conditional_edges("security", after_security, ["gate_close", "retry_security"])
+    g.add_conditional_edges("retry_security", after_retry, ["implement", "human", "defer"])
     g.add_edge("escalate", "human")
     g.add_conditional_edges("human", after_human, ["implement", END])
     g.add_edge("defer", END)
@@ -837,12 +911,38 @@ def _sync(ctx: Ctx, graph, task_id: str) -> dict:
         ctx.db.set_cost(task_id, values["cost_usd"])
     ctx.db.set_status(task_id, status, values.get("detail", ""))
     _announce_child(ctx, task_id, status)
+    if status in ("done", "aborted"):
+        note = _release_worktree(ctx, task_id, values)
+        if note:
+            detail = values.get("detail", "")
+            detail = f"{detail} · {note}" if detail else note
+            values = {**values, "detail": detail}
+            ctx.db.set_status(task_id, status, detail)
     return {"status": status, "gate": None, "values": values}
 
 
 def _failure_detail(e: Exception) -> str:
     """Any crash inside the graph leaves the task `failed` (retryable with `orq run`), never stuck in `running`."""
     return str(e) if isinstance(e, OrqError) else f"{type(e).__name__}: {e}"
+
+
+def _release_worktree(ctx: Ctx, task_id: str, values: dict) -> str:
+    """done y aborted ya no se reanudan. failed, deferred, rejected y waiting_gate conservan el checkout."""
+    if not values.get("workdir") or not values.get("repos"):
+        return ""
+    wd = ws.Workdir.from_state(values)
+    expected = paths.worktrees_dir(ctx.profile.slug) / task_id
+    try:
+        if Path(values["workdir"]).resolve() != expected.resolve():
+            return ""
+        if ws.retire(ctx.profile, task_id, wd):
+            if ctx.progress:
+                ctx.progress(task_id, "worktree retirado")
+            return "worktree retirado"
+    except OrqError as e:
+        ctx.db.event(task_id, "retire", str(e))
+        return f"el worktree sigue en {expected}: {e}"
+    return ""
 
 
 def _invoke(ctx: Ctx, task_id: str, payload: Any) -> dict:

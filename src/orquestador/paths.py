@@ -83,8 +83,6 @@ def orchestrator_adr_dir() -> Path:
     return Path(os.environ[ADR_ENV]) if os.environ.get(ADR_ENV) else REPO_ROOT / "docs" / "adr"
 
 
-def project_adr_dir(slug: str) -> Path:
-    """Decisiones que el orquestador toma al trabajar en un proyecto: datos del orquestador, nunca dentro del proyecto."""
-    p = home() / "adr" / slug
-    p.mkdir(parents=True, exist_ok=True)
-    return p
+def legacy_project_adr_dir(slug: str) -> Path:
+    """Almacén anterior al ADR 0036 (`<ORQ_HOME>/adr/<slug>`). Solo lo lee `orq adr migrate`; ya no se escribe."""
+    return home() / "adr" / slug

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 
 from . import lessons
-from .adr import AdrStore
+from .adr import ProjectAdrs
 from .owners import needs_ux
 from .permissions import agent_commands, commands_for, scope_command
 from .profile import ARCHITECTURES, ProjectProfile
@@ -30,9 +30,11 @@ PLAN_SCHEMA = {
             "properties": {"title": {"type": "string"}, "requirement": {"type": "string"},
                            "needs_decision": {"type": "boolean"},
                            "files": {"type": "array", "items": {"type": "string"}}}}},
-        "adr": {"type": "object", "additionalProperties": False, "required": ["needed", "title", "context", "decision"],
+        "adr": {"type": "object", "additionalProperties": False,
+                "required": ["needed", "title", "context", "decision", "consequences"],
                 "properties": {"needed": {"type": "boolean"}, "title": {"type": "string"},
-                               "context": {"type": "string"}, "decision": {"type": "string"}}},
+                               "context": {"type": "string"}, "decision": {"type": "string"},
+                               "consequences": {"type": "string"}}},
         "traces": {"type": "array", "items": {
             "type": "object", "additionalProperties": False, "required": ["id", "how", "detail"],
             "properties": {"id": {"type": "string"}, "how": {"type": "string", "enum": TRACE_HOW},
@@ -98,7 +100,9 @@ ROLE_INTRO = {
     "planner": "Eres el PLANIFICADOR. No escribes código: produces un plan mínimo y verificable a partir del contexto del "
                "explorador. Lista en `files` TODOS los archivos que se crearán o modificarán, incluidas las pruebas "
                "(`tests/`, `*.spec.*`, `*.test.*`), las e2e y la infraestructura (Docker, CI, Terraform) si el cambio las "
-               "toca. Marca `adr.needed` si el plan toma una decisión de arquitectura.\n"
+               "toca. Marca `adr.needed` si el plan toma una decisión de arquitectura. El título del ADR va sin número y "
+               "sin la marca ADR: el orquestador asigna el número. Si `needed` es verdadero, `consequences` "
+               "describe los efectos de la decisión; no lo dejes vacío.\n"
                "Trazabilidad: en `traces` va CADA id de spec del requerimiento (reglas, historias, criterios, endpoints, "
                "pantallas…) con cómo se cumple: `code`, `test`, `e2e` u `out_of_scope`. Un criterio de aceptación se cubre "
                "con `test` o `e2e`, y el archivo de esa prueba va en `files`. `out_of_scope` exige el motivo en `detail` "
@@ -139,6 +143,10 @@ ROLE_INTRO = {
                 "Si no apruebas, deja en `lessons` la regla general que habría evitado el error en CUALQUIER tarea de "
                 "este proyecto (una línea, sin ids ni nombres de esta tarea). Si apruebas o el error es puntual, "
                 "`lessons` va vacío.",
+    "security": "Eres el REVISOR DE SEGURIDAD. No tienes herramientas: juzga el diff por riesgos de construcción "
+                "(autenticación, autorización, secretos, inyección, datos sensibles, sesión, privilegios y contratos "
+                "públicos). Aprueba solo si no hay hallazgos blocker ni major. Describe el riesgo y el arreglo; no "
+                "propongas exploits ni pruebas de ataque. `traces` y `lessons` van vacíos: son del revisor.",
     "po": "Eres el PRODUCT OWNER. No escribes código y no decides si la tarea sigue. Antes de dejar una nota abierta en "
           "el backlog, consultas la solicitud y la fuente de verdad declarada. Los trozos del índice son la puerta de "
           "entrada: si no traen la regla, busca con Grep o Read en esos documentos los identificadores de spec que trae "
@@ -232,11 +240,14 @@ def project_context(profile: ProjectProfile, commands: list[str] | None = None, 
               f"- Comandos permitidos: {', '.join(f'`{c}`' for c in (agent_commands(p) if commands is None else commands)) or 'ninguno'}"
               + (" (admiten argumentos extra)" if perms.command_prefixes else " (exactos)"),
               f"- Red: {'sí' if perms.network else 'no'}. Git: solo el orquestador."]
-    adrs = AdrStore.for_project(p.slug).summary()
-    lines += ["\n## Decisiones registradas (ADR del orquestador para este proyecto)",
+    index = ProjectAdrs(p)
+    adrs = index.summary()
+    where = ", ".join(f"`{loc.rel}`" for loc in index.locations)
+    lines += [f"\n## Decisiones registradas (ADR del proyecto, en {where})",
               adrs or "(ninguna todavía)",
-              "Los únicos ADR válidos son los de esta lista. No tomes como decisiones vigentes los ADR o documentos de "
-              "decisión que encuentres dentro del repositorio."]
+              "Los ADR vigentes son los de esta lista; están en esas carpetas y puedes leerlos. Cualquier otro documento "
+              "de decisión del repositorio solo cuenta si aparece en las convenciones de abajo. No crees ni edites ADR: "
+              "si el plan toma una decisión de arquitectura, va en `adr` y el orquestador la escribe."]
     conv = _conventions(profile)
     if conv:
         lines += ["\n## Convenciones del proyecto", conv]
@@ -463,7 +474,8 @@ def normalize_plan(plan: object) -> dict:
             "risk": risk, "questions": strings("questions"), "assumptions": strings("assumptions"),
             "followups": cleaned,
             "adr": {"needed": bool(adr.get("needed")), "title": str(adr.get("title", "")),
-                    "context": str(adr.get("context", "")), "decision": str(adr.get("decision", ""))},
+                    "context": str(adr.get("context", "")), "decision": str(adr.get("decision", "")),
+                    "consequences": str(adr.get("consequences", ""))},
             "traces": [{"id": t["id"].strip().upper(), "how": t.get("how", "code"), "detail": str(t.get("detail", ""))}
                        for t in traces]}
 
@@ -495,3 +507,10 @@ def reviewer_prompt(requirement: str, plan: dict, diff: str, checks: list[dict],
     notes = handoff_block(handoff, "Lo que dicen los agentes que escribieron (contrástalo con el diff)")
     return (f"{_req(requirement)}\n\n## Plan aprobado\n{json.dumps(plan, ensure_ascii=False, indent=2)}\n\n"
             f"## Comandos ejecutados por el orquestador\n{chk}\n{notes}\n{scope}{clip}\n## Diff\n```diff\n{diff}\n```")
+
+
+def security_prompt(requirement: str, plan: dict, diff: str, checks: list[dict], part: tuple[int, int] = (1, 1),
+                    part_files: list[str] | None = None, all_files: list[str] | None = None,
+                    clipped: list[str] | None = None) -> str:
+    """Mismo material que el revisor: el juicio de seguridad mira el diff, el plan y los comandos."""
+    return reviewer_prompt(requirement, plan, diff, checks, part, part_files, all_files, clipped)

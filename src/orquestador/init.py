@@ -13,6 +13,7 @@ from rich.console import Console
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 
+from . import adr as adr_mod
 from . import lucene_index, paths
 from .db import Db
 from .detect import Detection, detect
@@ -23,7 +24,7 @@ from . import code_graph
 from . import trace as tr
 from .owners import needs_ux
 from .profile import (ARCHITECTURES, CHECK_KINDS, MODE_HELP, MODEL_PRESET_HELP, MODEL_PRESETS, MODES,
-                      PERMISSION_PROFILES, CodeGraph, Commands, Component, Jira, Models, Permissions, ProjectProfile,
+                      PERMISSION_PROFILES, Adrs, CodeGraph, Commands, Component, Jira, Models, Permissions, ProjectProfile,
                       Quality, Traceability, Workspace, save, slugify)
 from .tui import save_settings, settings
 
@@ -258,16 +259,19 @@ def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> P
     if preset == "personalizado":
         roles = (ask.text("Modelo del planificador", "opus"), ask.text("Modelo del implementador", "sonnet"),
                  ask.text("Modelo del revisor", "sonnet"))
+        security = ask.text("Modelo de seguridad", "sonnet")
     else:
         roles = MODEL_PRESETS[preset]
+        security = roles[2]
     timeout_s = int(ask.text("Tope por llamada de agente, en segundos (si se pasa, continúa una vez sobre lo que hizo)",
                              "1200"))
     models = Models(runner=runner, planner=roles[0], implementer=roles[1], reviewer=roles[2],  # type: ignore[arg-type]
-                    timeout_s=timeout_s)
+                    security=security, timeout_s=timeout_s)
     gates = gates.model_copy(update={"max_task_minutes": int(ask.text(
         "Minutos de trabajo activo por tarea antes de dejar de reintentar (0 = sin tope)", "0"))})
 
     workspace, perms = _ask_git(ask, console, det, root, components, perms)
+    adrs = _ask_adr(ask, console, root, components)
     jira = _ask_jira(ask, console, slug)
     cg = _ask_code_graph(ask, console, architecture)
     _ask_tui(ask, console)
@@ -275,7 +279,8 @@ def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> P
     profile = ProjectProfile(name=name, slug=slug, root=str(root), description=description, architecture=architecture,
                              architecture_notes=notes, languages=languages, components=components,
                              conventions=conventions, corpus=corpus, permissions=perms, models=models, gates=gates,
-                             workspace=workspace, jira=jira, code_graph=cg, trace=trace, quality=quality)
+                             workspace=workspace, jira=jira, code_graph=cg, trace=trace, quality=quality,
+                             adr=adrs)
     path = save(profile)
     db = Db()
     try:
@@ -288,6 +293,11 @@ def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> P
         _install_lucene(profile, console)
     console.rule("[bold green]Listo")
     console.print(f"Perfil guardado en {path}")
+    for line in adr_mod.ProjectAdrs(profile).describe():
+        console.print(line)
+    if perms.git != "push_branch" and workspace.isolation != "in_place":
+        console.print("  Los ADR viajan con git: con esta configuración el orquestador no sube cambios, así que otra "
+                      "máquina los verá solo cuando alguien haga push.")
     console.print(f"Siguiente: orq task new --project {slug} --mode verify --title \"...\" --requirement \"...\"")
     return profile
 
@@ -322,6 +332,28 @@ def _ask_git(ask: Asker, console: Console, det: Detection, root: Path, component
     git = "push_branch" if push else "local_commit" if commits else "none"
     return (Workspace(isolation=isolation, base_branch=base, remote=remote),  # type: ignore[arg-type]
             perms.model_copy(update={"git": git, "push_modes": push_modes}))
+
+
+def _ask_adr(ask: Asker, console: Console, root: Path, components: list[Component]) -> Adrs:
+    """ADR 0036: los ADR del proyecto viven en docs/adr de cada repo. El init crea las carpetas y elige el principal."""
+    console.rule("[bold]ADR del proyecto")
+    console.print("  Las decisiones que el orquestador tome sobre este proyecto se guardan en docs/adr de sus repos, para "
+                  "que viajen con git. No se guardan en ORQ_HOME.")
+    adr_dir = ask.text("Carpeta de ADR dentro de cada repo", "docs/adr")
+    repo_comps = [c for c in components if c.repo]
+    primary = ""
+    if len(repo_comps) > 1:
+        names = [c.name for c in repo_comps]
+        console.print("  Una decisión que cruza componentes se guarda una sola vez, en el componente principal.")
+        primary = ask.choice("Componente principal para los ADR", names, names[0])
+    adrs = Adrs(dir=adr_dir, primary=primary)
+    for loc in adr_mod.locations(ProjectProfile(name="x", slug="x", root=str(root), architecture="otro",
+                                                components=components, adr=adrs)):
+        target = loc.root / adr_dir
+        if loc.root.is_dir() and not target.exists():
+            target.mkdir(parents=True, exist_ok=True)
+            console.print(f"  Creada {target}")
+    return adrs
 
 
 def _ask_jira(ask: Asker, console: Console, slug: str) -> Jira:

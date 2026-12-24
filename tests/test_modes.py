@@ -4,7 +4,6 @@ import pytest
 from conftest import plan, writer
 
 from orquestador import paths
-from orquestador.adr import AdrStore
 from orquestador.errors import OrqError
 from orquestador.graph import autopilot, continue_full, resume, start
 
@@ -23,15 +22,19 @@ def branch_files(repo, task_id):
 def test_verify_only_analyzes_and_proposes(ctx_factory, repo):
     ctx = ctx_factory({"planner": plan(questions=["¿Qué base de datos?"],
                                        followups=[{"title": "Agregar caché", "requirement": "r", "needs_decision": False}],
-                                       adr={"needed": True, "title": "Usar Redis", "context": "c", "decision": "d"})})
+                                       adr={"needed": True, "title": "Usar Redis", "context": "c", "decision": "d",
+                                            "consequences": "La caché queda detrás de un puerto."})})
     ctx.db.create_task("V1", "demo", "Analizar", "req", "verify")
     res = start(ctx, "V1")
     assert res["status"] == "done" and res["gate"] is None
-    assert [c.role for c in ctx.runner.calls] == ["explorer", "planner", "po"]
+    assert [c.role for c in ctx.runner.calls] == ["explorer", "planner", "po", "po"]  # el PO ve el ADR y el seguimiento
     assert not (repo / "nuevo.py").exists()
-    assert [r["kind"] for r in ctx.db.backlog("demo")] == ["followup"]  # verify propone; no lanza tareas
+    items = ctx.db.backlog("demo")
+    assert sorted(r["kind"] for r in items) == ["decision", "followup"]  # verify propone; no lanza tareas
+    [decision] = [r for r in items if r["kind"] == "decision"]
+    assert decision["title"].startswith("ADR propuesto (verify): Usar Redis")
     assert ctx.db.pending("demo") == []
-    assert [a.title for a in AdrStore.for_project("demo").list()] == ["Usar Redis"]
+    assert not (repo / "docs" / "adr").exists()
 
 
 # ---------------------------------------------------------------- supervised
@@ -60,6 +63,17 @@ def test_supervised_stale_hash_is_refused_and_gate_stays(ctx_factory):
     assert resume(ctx, "S2", approve(res))["gate"]["gate"] == "CIERRE"
 
 
+def test_security_major_finding_retries_like_the_reviewer(ctx_factory):
+    ctx = ctx_factory({"planner": plan(), "implementer": writer(),
+                       "security": {"approved": False, "summary": "falta autorización",
+                                    "findings": [{"severity": "major", "file": "nuevo.py",
+                                                  "message": "el RPC no comprueba el rol"}]}})
+    ctx.db.create_task("S4", "demo", "t", "req", "supervised")
+    res = resume(ctx, "S4", approve(start(ctx, "S4")))
+    assert res["gate"]["gate"] == "HUMAN" and "no comprueba el rol" in res["gate"]["feedback"]
+    assert "security" in [c.role for c in ctx.runner.calls]
+
+
 def test_supervised_exhausted_retries_go_to_human(ctx_factory):
     ctx = ctx_factory({"planner": plan(), "implementer": writer(),
                        "reviewer": {"approved": False, "summary": "mal",
@@ -78,7 +92,8 @@ def test_full_self_approves_and_sends_decisions_to_backlog(ctx_factory, repo):
                                        followups=[{"title": "Hacer B", "requirement": "rb", "needs_decision": False,
                                                    "files": ["otro.py"]},
                                                   {"title": "Elegir proveedor", "requirement": "rp", "needs_decision": True}],
-                                       adr={"needed": True, "title": "Usar ISO", "context": "c", "decision": "d"}),
+                                       adr={"needed": True, "title": "ADR 0001: Usar ISO", "context": "c", "decision": "d",
+                                            "consequences": "Las fechas salen en ISO 8601."}),
                        "implementer": writer()})
     ctx.db.create_task("F1", "demo", "Hacer A", "req", "full")
     res = start(ctx, "F1")
@@ -88,7 +103,12 @@ def test_full_self_approves_and_sends_decisions_to_backlog(ctx_factory, repo):
     child = res["values"]["spawned"]
     assert len(child) == 1 and ctx.db.task(child[0])["parent"] == "F1" and ctx.db.task(child[0])["mode"] == "full"
     assert ctx.db.task(child[0])["requirement"] == "rb\n\nTarea padre F1: Hacer A\n\nreq"
-    assert len(AdrStore.for_project("demo").list()) == 1  # el ADR se crea una sola vez
+    [adr] = [f for f in branch_files(repo, "F1") if f.startswith("docs/adr/")]  # el ADR se crea una sola vez
+    assert adr.startswith("docs/adr/0001-usar-iso")
+    body = subprocess.run(["git", "show", f"orq/F1:{adr}"], cwd=repo, capture_output=True, text=True).stdout
+    assert "# 0001. Usar ISO" in body and "Las fechas salen en ISO 8601." in body
+    assert len([r for r in ctx.db.backlog("demo")
+                if r["kind"] == "decision" and r["title"].startswith("Revisar ADR 0001")]) == 1
     assert "nuevo.py" in branch_files(repo, "F1")
 
 

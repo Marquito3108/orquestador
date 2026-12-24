@@ -19,9 +19,11 @@ def approve(res):
 
 
 def failing_check(tmp_path):
-    """Un test que siempre falla con una salida distinta: no hay estancamiento, solo gasto de tiempo."""
+    """Un test que siempre falla con una salida distinta: no hay estancamiento, solo gasto de tiempo.
+
+    Solo letras g-v: la huella del fallo ignora números y hashes, y con ellos dos fallos podían verse iguales."""
     script = tmp_path / "t.py"
-    script.write_text("import sys, uuid\nprint('fallo', uuid.uuid4().hex[:3] + 'zz')\nsys.exit(1)\n", encoding="utf-8")
+    script.write_text("import sys, uuid\nprint('fallo', ''.join(chr(103 + int(c, 16)) for c in uuid.uuid4().hex))\nsys.exit(1)\n", encoding="utf-8")
     return [Component(name="app", path=".", kind="backend", commands=Commands(test=f'{PY} "{script}"'))]
 
 

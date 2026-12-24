@@ -34,7 +34,8 @@ def test_full_calls_only_the_owners_of_the_plan(ctx_factory):
     ctx.db.create_task("Z1", "demo", "t", "req", "full")
     res = start(ctx, "Z1")
     assert res["status"] == "done"
-    assert [c.role for c in ctx.runner.calls] == ["explorer", "planner", "implementer", "tester", "devops", "reviewer"]
+    assert [c.role for c in ctx.runner.calls] == ["explorer", "planner", "implementer", "tester", "devops", "reviewer",
+                                                   "security"]
     def zone(role):
         return ctx.runner.calls[[c.role for c in ctx.runner.calls].index(role)].prompt.split("Archivos de tu zona")[1]
     assert "- app.py" in zone("implementer") and "test_app" not in zone("implementer")

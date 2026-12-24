@@ -60,9 +60,9 @@ PERMISSION_PROFILES = ("estricto", "equilibrado", "autonomo")
 GitPolicy = Literal["none", "local_commit", "push_branch"]
 
 
-def slugify(text: str) -> str:
+def slugify(text: str, limit: int = 40) -> str:
     s = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode().lower()
-    return re.sub(r"[^a-z0-9]+", "-", s).strip("-")[:40].strip("-") or "proyecto"
+    return re.sub(r"[^a-z0-9]+", "-", s).strip("-")[:limit].strip("-") or "proyecto"
 
 
 class _Model(BaseModel):
@@ -154,6 +154,7 @@ class Models(_Model):
     e2e: str = "sonnet"
     devops: str = "sonnet"      # solo infraestructura
     reviewer: str = "sonnet"
+    security: str = "sonnet"    # revisa el diff por riesgos de construcción, después del revisor
     po: str = "sonnet"          # decide si una nota del backlog sigue abierta
     timeout_s: int = 1200              # tope por llamada de agente
     timeouts: dict[str, int] = {}      # tope propio por rol (p. ej. {implementer = 2400, reviewer = 600})
@@ -162,7 +163,7 @@ class Models(_Model):
     @field_validator("timeouts")
     @classmethod
     def _timeouts(cls, v: dict[str, int]) -> dict[str, int]:
-        roles = {"explorer", "planner", "ux", "implementer", "tester", "e2e", "devops", "reviewer", "po"}
+        roles = {"explorer", "planner", "ux", "implementer", "tester", "e2e", "devops", "reviewer", "security", "po"}
         bad = [k for k in v if k not in roles]
         if bad:
             raise ValueError(f"roles desconocidos en timeouts: {bad} (usa {', '.join(sorted(roles))})")
@@ -302,6 +303,20 @@ class CodeGraph(_Model):
     ignore: list[str] = []  # patrones extra estilo .graphifyignore (relativos al proyecto)
 
 
+class Adrs(_Model):
+    """ADR del proyecto (ADR 0036): viven en `docs/adr` de cada repo del proyecto y viajan con git."""
+    dir: str = "docs/adr"   # relativo a cada repo-componente (o a la raíz si el proyecto es un solo repo)
+    primary: str = ""       # componente que guarda las decisiones que cruzan componentes (vacío = el primer repo)
+
+    @field_validator("dir")
+    @classmethod
+    def _dir(cls, v: str) -> str:
+        v = v.replace("\\", "/").strip().strip("/")
+        if not v or v.startswith("/") or re.match(r"^[A-Za-z]:", v) or ".." in v.split("/"):
+            raise ValueError(f"adr.dir debe ser una ruta relativa sin '..': {v!r}")
+        return v
+
+
 class ProjectProfile(_Model):
     version: int = 1
     name: str
@@ -323,6 +338,7 @@ class ProjectProfile(_Model):
     code_graph: CodeGraph = CodeGraph()
     trace: Traceability = Traceability()
     quality: Quality = Quality()
+    adr: Adrs = Adrs()
 
     @field_validator("root")
     @classmethod
@@ -374,6 +390,8 @@ class ProjectProfile(_Model):
                              "de trabajo del usuario)")
         if self.workspace.isolation == "multi_repo" and not any(c.repo for c in self.components):
             raise ValueError("multi_repo requiere al menos un componente marcado como repo")
+        if self.adr.primary and self.adr.primary not in [c.name for c in self.components if c.repo]:
+            raise ValueError(f"adr.primary debe ser un componente con repo propio: {self.adr.primary!r}")
         return self
 
     @property

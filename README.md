@@ -4,6 +4,18 @@ Orquestador multiagente que no está atado a ningún stack, sobre LangGraph y SQ
 con `orq init`, que registra su arquitectura, lenguajes, componentes y comandos, permisos, modelos, espacio de trabajo,
 publicación de cambios y Jira. Después recibe tareas en uno de tres modos.
 
+## Skills
+
+Las skills del chat viven en `skills/` y también en `.cursor/skills/` y `.claude/skills/`, para que Cursor y Claude las
+carguen al abrir el repo en Windows o en macOS.
+
+| Skill | Para qué |
+|---|---|
+| `orq-chat` | Opera este orquestador desde el chat: init, verify, supervised, full, gates y Jira. |
+| `handoff` | Deja el estado de la sesión listo para retomarlo en otro chat. |
+
+En Windows el lanzador es `orq.cmd`. En macOS y Linux es `./orq`.
+
 | Modo | Qué hace | Quién aprueba |
 |---|---|---|
 | `verify` | Analiza y propone (plan, preguntas, tareas sugeridas, ADR). No toca archivos. | Nadie: el plan es el entregable |
@@ -16,8 +28,8 @@ El trabajo se reparte entre agentes. El explorador lee el proyecto, el planifica
 un validador de UX lo juzga. Tras aprobarlo, escriben por separado el implementador (código), el tester (pruebas), el de
 e2e y devops (infraestructura): cada uno solo en los archivos de su zona. El tester y el e2e escriben las pruebas y pueden
 compilar; las suites las corre el orquestador. Levanta el entorno (`setup`) y corre build, test, lint, e2e y audit (audit
-es consultivo). El revisor juzga el diff. Antes de dejar una nota abierta en el backlog, el PO consulta la solicitud y la
-fuente de verdad: busca en el índice Lucene por los ids de spec de la nota (los que declara el proyecto), no por el
+es consultivo). El revisor juzga el diff y, si lo aprueba, el revisor de seguridad busca riesgos de construcción
+(ADR 0038). Antes de dejar una nota abierta en el backlog, el PO consulta la solicitud y la fuente de verdad: busca en el índice Lucene por los ids de spec de la nota (los que declara el proyecto), no por el
 requerimiento entero, y si el trozo no alcanza lee el documento declarado. Si la fuente ya la responde o no la respalda,
 la cierra. No decide si la tarea sigue, y nunca cierra un hueco de trazabilidad, algo fuera de alcance ni algo bloqueado
 (ADR 0028). En `verify` el flujo termina en el plan; en `supervised` una persona aprueba cada gate; en `full` el
@@ -30,70 +42,86 @@ motivo a la vista. Reabrirla, o aprobar un reintento en el GATE-HUMAN, reinicia 
 cuenta desde ese momento. Con `workspace.merge_on_close`, el cierre aprobado fusiona `orq/<tarea>` a la rama base con
 `--no-ff`. En `supervised` esa fusión espera el GATE-CIERRE; en `full` solo es automática si el plan es de riesgo bajo
 y la tarea está hecha de verdad: sin huecos de trazabilidad, con cada id en alcance `verified` y sin nada bloqueado. Si
-no, espera el GATE-CIERRE, y ese gate lo decide una persona (ADR 0031 y 0034). Una derivada es una tarea con los mismos estados. `orq signals` y `orq task status` dicen cuándo entra en
-curso y cuándo termina (`done`, `failed`, `deferred`, `waiting_gate`, `aborted`).
+no, espera el GATE-CIERRE, y ese gate lo decide una persona (ADR 0031 y 0034). Al quedar `done`, o al cancelar una
+tarea que ya no está en curso, el orquestador retira el worktree y conserva la rama; `failed`, `deferred`,
+`waiting_gate` y un cierre rechazado lo conservan (ADR 0035). Una derivada es una tarea con los mismos estados.
+`orq signals` y `orq task status` dicen cuándo entra en curso y cuándo termina (`done`, `failed`, `deferred`, `waiting_gate`, `aborted`).
 
 Cada tarea tiene un id corto, `<n>-<título>` (`14-crear-contrasena`), y basta el número para cualquier comando:
 `orq run 14` (ADR 0023).
 
 ## Instalación
 
+Windows:
+
 ```powershell
 py -3.13 -m venv .venv
 .venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
-El lanzador es `orq.cmd` en la raíz del repo, que usa el Python del `.venv`. `orq.exe` de `.venv\Scripts` puede estar
-bloqueado por la política del equipo. También funciona `python -m orquestador`.
+macOS y Linux:
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e ".[dev]"
+chmod +x orq
+```
+
+El lanzador de Windows es `orq.cmd` y el de macOS/Linux es `orq`; los dos usan el Python del `.venv`. `orq.exe` de
+`.venv\Scripts` puede estar bloqueado por la política del equipo. También funciona `python -m orquestador`.
 
 SQLite y LangGraph entran con ese `pip install`. No se piden otra vez en el init. Lucene necesita un JDK 21 (`java` y
 `javac`) ya instalado; si no está, el init avisa y puede seguir sin índice. Graphify no se instala a mano: el init
 pregunta y, si se acepta, lo baja solo (hace falta internet).
 
 Los datos van en `ORQ_HOME`. Por defecto es `%LOCALAPPDATA%\orq` en Windows y `~/.local/share/orq` en Linux/macOS, e
-incluye perfiles, `orq.db`, checkpoints, worktrees, logs de los agentes y ADR por proyecto.
+incluye perfiles, `orq.db`, checkpoints, worktrees y logs de los agentes. Los ADR de cada proyecto NO van ahí: viven en
+`docs/adr/` de los repos del proyecto y viajan con git (ADR 0036).
 
 ## Uso
 
-```powershell
-.\orq.cmd init C:\ruta\al\proyecto        # interactivo; --yes acepta lo detectado
-.\orq.cmd show --project mi-proyecto
+En Windows el comando es `.\orq.cmd`. En macOS y Linux es `./orq`. Los ejemplos escriben `orq`.
 
-.\orq.cmd task new --project mi-proyecto --mode verify --title "Analizar login" --requirement "..."
-.\orq.cmd run <tarea>
-.\orq.cmd task report <tarea>              # evidencia de cierre: comandos, ids trazados, qué quedó hecho
-.\orq.cmd lessons list --project mi-proyecto   # lecciones que aprendieron los agentes (add "..." / clear)
+```powershell
+orq init C:\ruta\al\proyecto        # interactivo; --yes acepta lo detectado
+orq show --project mi-proyecto
+
+orq task new --project mi-proyecto --mode verify --title "Analizar login" --requirement "..."
+orq run <tarea>
+orq task report <tarea>              # evidencia de cierre: comandos, ids trazados, qué quedó hecho
+orq lessons list --project mi-proyecto   # lecciones que aprendieron los agentes (add "..." / clear)
 
 # supervised: la tarea se detiene en cada gate
-.\orq.cmd gate show <tarea>
-.\orq.cmd gate approve <tarea> <hash8>     # o: gate reject <tarea> --reason "..."
+orq gate show <tarea>
+orq gate approve <tarea> <hash8>     # o: gate reject <tarea> --reason "..."
 
 # en el GATE-PLAN también se puede pedir otro plan o editarlo (vuelve al gate con hash nuevo)
-.\orq.cmd gate revise <tarea> <hash8> --feedback "..."
-.\orq.cmd gate show <tarea> --json --out plan.json
-.\orq.cmd gate edit <tarea> <hash8> --plan-file plan.json
+orq gate revise <tarea> <hash8> --feedback "..."
+orq gate show <tarea> --json --out plan.json
+orq gate edit <tarea> <hash8> --plan-file plan.json
 
 # plan pensado en el chat: no se llama al planificador; pasa por las mismas verificaciones
-.\orq.cmd task new --project mi-proyecto --mode supervised --title "..." --requirement "..." --plan-file plan.json
+orq task new --project mi-proyecto --mode supervised --title "..." --requirement "..." --plan-file plan.json
 
 # full: el orquestador ejecuta, se aprueba y lanza las tareas derivadas
-.\orq.cmd task new --project mi-proyecto --mode full --title "..." --requirement "..."
-.\orq.cmd auto --project mi-proyecto
-.\orq.cmd backlog list --project mi-proyecto
-.\orq.cmd backlog promote <id> --mode supervised   # o: backlog resolve <id> --note "..."
+orq task new --project mi-proyecto --mode full --title "..." --requirement "..."
+orq auto --project mi-proyecto
+orq backlog list --project mi-proyecto
+orq backlog promote <id> --mode supervised   # o: backlog resolve <id> --note "..."
 
 # Jira (si se conectó en el init)
-.\orq.cmd jira test --project mi-proyecto
-.\orq.cmd jira inbox --project mi-proyecto
-.\orq.cmd jira take PROJ-123 --mode supervised
+orq jira test --project mi-proyecto
+orq jira inbox --project mi-proyecto
+orq jira take PROJ-123 --mode supervised
 
-.\orq.cmd tui                              # panel en vivo (se abre solo en otra terminal)
-.\orq.cmd tui --autostart off              # no abrirlo automáticamente
-.\orq.cmd adr list                         # ADR del diseño del orquestador
-.\orq.cmd adr list --project mi-proyecto   # decisiones del orquestador en ese proyecto
-.\orq.cmd graph                            # grafo LangGraph en Mermaid
-.\orq.cmd map --project mi-proyecto        # mapa de código Graphify (bajo ORQ_HOME)
-.\orq.cmd map --project mi-proyecto --query "how does auth reach vacantes"
+orq tui                              # panel en vivo (se abre solo en otra terminal)
+orq tui --autostart off              # no abrirlo automáticamente
+orq adr list                         # ADR del diseño del orquestador
+orq adr list --project mi-proyecto   # ADR del proyecto: dónde están, último número y qué falta por subir
+orq adr migrate --project mi-proyecto # una sola vez: copia al repo los ADR que había en ORQ_HOME/adr/<slug>
+orq graph                            # grafo LangGraph en Mermaid
+orq map --project mi-proyecto        # mapa de código Graphify (bajo ORQ_HOME)
+orq map --project mi-proyecto --query "how does auth reach vacantes"
 ```
 
 ## El TUI
@@ -142,7 +170,8 @@ Ver `docs/adr/` (ADR propios del orquestador). En resumen:
   orquestador.
 - Los agentes corren aislados de la configuración personal de Claude: sin hooks, MCP ni skills del usuario (ADR 0010).
 - Git solo lo ejecuta el orquestador. Se commitea exactamente lo revisado; los artefactos de build y pruebas se ignoran.
-- Los ADR pertenecen solo al orquestador: no se leen ni se escriben ADR dentro de los proyectos.
+- Los ADR del proyecto viven en `docs/adr/` de sus repos, una serie por proyecto; el orquestador los escribe dentro
+  del diff de la tarea y el cierre los acepta (ADR 0036). Los de diseño del orquestador están en `docs/adr/` de este repo.
 - Lucene indexa docs declarados (ADR 0017); Graphify indexa el mapa de código bajo `ORQ_HOME` (ADR 0018).
 - Si el proyecto numera sus specs, el plan traza cada id del requerimiento con cómo se cumple. Los prefijos son los de
   cada proyecto: el `init` los propone a partir del corpus y no hay ninguno fijo. Un criterio de aceptación
@@ -159,6 +188,10 @@ Ver `docs/adr/` (ADR propios del orquestador). En resumen:
 
 ```powershell
 .venv\Scripts\python.exe -m pytest -q
+```
+
+```bash
+.venv/bin/python -m pytest -q
 ```
 
 Matrices de pruebas en `docs/pruebas/`.

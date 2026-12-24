@@ -13,10 +13,11 @@ const nodes = {
   explore: { x: 28, y: 144, kind: "step", title: "explore", writes: ["dossier", "cost_usd"], text: "Si ya hay plan del chat o dossier, no vuelve a leer. Si no, llama al explorador." },
   plan: { x: 28, y: 210, kind: "step", title: "plan", writes: ["plan", "plan_hash", "plan_by", "given_plan", "plan_feedback", "plan_action", "trace_gaps", "cost_usd"], text: "Adopta el plan dado o llama al planificador. Un revise usa plan_feedback. Si el plan deja ids de spec sin cubrir, el planificador lo completa una vez; lo que quede va a trace_gaps." },
   ux: { x: 28, y: 276, kind: "step", title: "ux", writes: ["ux", "cost_usd"], text: "Solo corre si el proyecto tiene interfaz. Si no, no escribe nada." },
-  triage: { x: 28, y: 342, kind: "cond", title: "triage", writes: ["critical", "adr"], text: "En full anota backlog, incluidos los huecos de trazabilidad y lo fuera de alcance; el PO decide si cada nota queda abierta. La arista mira mode: verify va a finalize." },
-  finalize: { x: 220, y: 342, kind: "end", title: "finalize", writes: ["status", "spawned", "commits", "pushed", "adr", "evidence", "detail"], text: "Cierra la tarea y escribe la evidencia [V]/[S]. En verify no escribe código. status queda done. Una derivada solo nace si trae archivos, no está hecha ni duplicada, y el PO la deja vigente. Al terminar avisa su estado. commits y pushed van aparte: done no afirma que el push haya salido. Sin push, pushed queda en falso." },
+  triage: { x: 28, y: 342, kind: "cond", title: "triage", writes: ["critical"], text: "En full anota backlog, incluidos los huecos de trazabilidad y lo fuera de alcance; el PO decide si cada nota queda abierta. La arista mira mode: verify va a finalize." },
+  finalize: { x: 220, y: 342, kind: "end", title: "finalize", writes: ["status", "spawned", "commits", "pushed", "evidence", "detail"], text: "Cierra la tarea y escribe la evidencia [V]/[S]. En verify no escribe código: el ADR propuesto va al backlog. Al quedar done se retira el worktree y se conserva la rama. status queda done. Una derivada solo nace si trae archivos, no está hecha ni duplicada, y el PO la deja vigente. Al terminar avisa su estado. commits y pushed van aparte: done no afirma que el push haya salido. Sin push, pushed queda en falso." },
   gate_plan: { x: 28, y: 418, kind: "gate", title: "gate_plan", writes: ["plan_action", "plan_rounds", "plan_feedback", "given_plan", "plan_by", "status", "detail"], text: "interrupt() en supervised, o en full si hay crítico. Sin efectos al lado: el backlog ya se escribió en triage." },
   isolate: { x: 28, y: 494, kind: "step", title: "isolate", writes: ["workdir", "repos"], text: "Crea el worktree de la tarea y guarda su ruta en el estado." },
+  write_adr: { x: 220, y: 494, kind: "step", title: "write_adr", writes: ["adr", "baseline"], text: "Si el plan decide un ADR, lo escribe en docs/adr del repo dentro del worktree, con el número reservado en orq.db. Así entra al diff y el cierre lo puede aceptar. En full deja la nota Revisar ADR en el backlog." },
   implement: { x: 28, y: 570, kind: "cond", title: "implement", writes: ["baseline", "changed", "violations", "handoff", "cost_usd"], text: "Escribe por zona; en una vuelta de corrección, solo las zonas de retry_roles. Un agente cortado por tiempo continúa una vez sobre lo que escribió. Cada escritor recibe el contexto del explorador y el relevo de los anteriores (qué hicieron, verificaron y no pudieron). Lo bloqueado va al backlog en full. Si hay violación, la arista mira mode." },
   escalate: { x: 220, y: 548, kind: "step", title: "escalate", writes: ["detail"], text: "Solo full. Anota la violación como crítica y pasa a human." },
   human: { x: 220, y: 624, kind: "gate", title: "human", writes: ["status", "retries", "violations", "feedback", "feedback_hash", "retry_roles", "active_from", "detail"], text: "GATE-HUMAN con interrupt(). Rechazar deja status aborted. Aprobar pone retries en 0, reinicia la huella del fallo, abre todas las zonas y el tope de tiempo de la tarea cuenta desde ahí." },
@@ -24,9 +25,11 @@ const nodes = {
   retry_checks: { x: 400, y: 646, kind: "cond", title: "retry_checks", writes: ["feedback", "retries", "feedback_hash", "retry_roles", "diff_hash", "detail"], text: "Suma el contador compartido retries, guarda el fallo en feedback y atribuye las zonas a rehacer. Corta si se agotó el tiempo de la tarea. Si la huella del fallo es la misma que la vuelta anterior, agota los reintentos." },
   review: { x: 28, y: 722, kind: "cond", title: "review", writes: ["review", "diff_hash", "feedback", "cost_usd"], text: "Revisa el diff por partes como adversario, contrasta el relevo de los escritores y da un veredicto por id. Al rechazar deja lecciones del proyecto. ok exige todas las partes, ningún hallazgo grave y ningún id missing." },
   retry_review: { x: 400, y: 722, kind: "cond", title: "retry_review", writes: ["retries", "feedback_hash", "retry_roles", "detail"], text: "Suma el mismo contador retries cuando la revisión no aprueba y rehace solo las zonas señaladas. El mismo fallo dos veces seguidas corta los reintentos." },
-  gate_close: { x: 28, y: 798, kind: "gate", title: "gate_close", writes: ["status", "detail", "accept_adr"], text: "Supervised hace interrupt() sobre diff_hash. Full aprueba solo, salvo que fusione a la base (merge_on_close) con plan de riesgo no bajo o tarea sin hecho = sí (huecos, ids sin verified, algo bloqueado): entonces espera a una persona, y gate continue no lo salta." },
-  defer: { x: 220, y: 798, kind: "end", title: "defer", writes: ["status", "detail", "evidence"], text: "Full, reintentos agotados. status deferred; el motivo queda en detail y en el backlog, y queda la evidencia. orq run la reabre en el mismo worktree con retries, huella y tope de tiempo en cero, y el implementador recibe el motivo." },
-  END: { x: 28, y: 874, kind: "end", title: "END", writes: ["status"], text: "El hilo termina. El último status queda en checkpoints.sqlite y en orq.db." },
+  security: { x: 28, y: 798, kind: "cond", title: "security", writes: ["security", "feedback", "cost_usd"], text: "Solo si review aprobó. Juzga el mismo diff por riesgos de construcción: autorización, secretos, inyección, datos sensibles, sesión y privilegios. Un hallazgo blocker o major rechaza." },
+  retry_security: { x: 400, y: 798, kind: "cond", title: "retry_security", writes: ["retries", "feedback_hash", "retry_roles", "detail"], text: "Suma el mismo contador retries cuando seguridad no aprueba y rehace solo las zonas señaladas. El mismo fallo dos veces seguidas corta los reintentos." },
+  gate_close: { x: 28, y: 874, kind: "gate", title: "gate_close", writes: ["status", "detail", "accept_adr"], text: "Supervised hace interrupt() sobre diff_hash. Full aprueba solo, salvo que fusione a la base (merge_on_close) con plan de riesgo no bajo o tarea sin hecho = sí (huecos, ids sin verified, algo bloqueado): entonces espera a una persona, y gate continue no lo salta." },
+  defer: { x: 220, y: 874, kind: "end", title: "defer", writes: ["status", "detail", "evidence"], text: "Full, reintentos agotados. status deferred; el motivo queda en detail y en el backlog, y queda la evidencia. orq run la reabre en el mismo worktree con retries, huella y tope de tiempo en cero, y el implementador recibe el motivo." },
+  END: { x: 28, y: 950, kind: "end", title: "END", writes: ["status"], text: "El hilo termina. El último status queda en checkpoints.sqlite y en orq.db." },
 }
 
 const edges = [
@@ -40,7 +43,8 @@ const edges = [
   { from: "gate_plan", to: "plan", kind: "cond", label: "revise / edit", modes: ["supervised", "full"] },
   { from: "gate_plan", to: "END", kind: "cond", label: "reject", modes: ["supervised", "full"] },
   { from: "gate_plan", to: "isolate", kind: "cond", label: "approve", modes: ["supervised", "full"] },
-  { from: "isolate", to: "implement", kind: "fixed", modes: ["supervised", "full"] },
+  { from: "isolate", to: "write_adr", kind: "fixed", modes: ["supervised", "full"] },
+  { from: "write_adr", to: "implement", kind: "fixed", modes: ["supervised", "full"] },
   { from: "implement", to: "checks", kind: "cond", label: "sin violación", modes: ["supervised", "full"] },
   { from: "implement", to: "escalate", kind: "cond", label: "violación y full", modes: ["full"] },
   { from: "implement", to: "human", kind: "cond", label: "violación", modes: ["supervised"] },
@@ -52,21 +56,26 @@ const edges = [
   { from: "retry_checks", to: "implement", kind: "cond", label: "quedan intentos", modes: ["supervised", "full"] },
   { from: "retry_checks", to: "defer", kind: "cond", label: "agotados, full", modes: ["full"] },
   { from: "retry_checks", to: "human", kind: "cond", label: "agotados", modes: ["supervised"] },
-  { from: "review", to: "gate_close", kind: "cond", label: "review.ok", modes: ["supervised", "full"] },
+  { from: "review", to: "security", kind: "cond", label: "review.ok", modes: ["supervised", "full"] },
   { from: "review", to: "retry_review", kind: "cond", label: "no aprobó", modes: ["supervised", "full"] },
   { from: "retry_review", to: "implement", kind: "cond", label: "quedan intentos", modes: ["supervised", "full"] },
   { from: "retry_review", to: "defer", kind: "cond", label: "agotados, full", modes: ["full"] },
   { from: "retry_review", to: "human", kind: "cond", label: "agotados", modes: ["supervised"] },
+  { from: "security", to: "gate_close", kind: "cond", label: "security.ok", modes: ["supervised", "full"] },
+  { from: "security", to: "retry_security", kind: "cond", label: "no aprobó", modes: ["supervised", "full"] },
+  { from: "retry_security", to: "implement", kind: "cond", label: "quedan intentos", modes: ["supervised", "full"] },
+  { from: "retry_security", to: "defer", kind: "cond", label: "agotados, full", modes: ["full"] },
+  { from: "retry_security", to: "human", kind: "cond", label: "agotados", modes: ["supervised"] },
   { from: "gate_close", to: "finalize", kind: "cond", label: "approve", modes: ["supervised", "full"] },
   { from: "gate_close", to: "END", kind: "cond", label: "rejected", modes: ["supervised"] },
   { from: "defer", to: "END", kind: "fixed", modes: ["full"] },
   { from: "finalize", to: "END", kind: "fixed" },
 ]
 
-const feliz = ["START", "prepare", "explore", "plan", "ux", "triage", "gate_plan", "isolate", "implement", "checks", "review", "gate_close", "finalize", "END"]
+const feliz = ["START", "prepare", "explore", "plan", "ux", "triage", "gate_plan", "isolate", "write_adr", "implement", "checks", "review", "security", "gate_close", "finalize", "END"]
 const hastaPlan = ["START", "prepare", "explore", "plan", "ux", "triage", "gate_plan"]
-const hastaImplement = ["START", "prepare", "explore", "plan", "ux", "triage", "gate_plan", "isolate", "implement"]
-const colaFeliz = ["checks", "review", "gate_close", "finalize", "END"]
+const hastaImplement = ["START", "prepare", "explore", "plan", "ux", "triage", "gate_plan", "isolate", "write_adr", "implement"]
+const colaFeliz = ["checks", "review", "security", "gate_close", "finalize", "END"]
 
 const paths = {
   verify: {
@@ -74,15 +83,15 @@ const paths = {
   },
   supervised: {
     feliz,
-    corregir: [...hastaPlan, "plan", "ux", "triage", "gate_plan", "isolate", "implement", ...colaFeliz],
+    corregir: [...hastaPlan, "plan", "ux", "triage", "gate_plan", "isolate", "write_adr", "implement", ...colaFeliz],
     rechazar_plan: [...hastaPlan, "END"],
     violacion: [...hastaImplement, "human", "implement", ...colaFeliz],
     agotado: [...hastaImplement, "checks", "retry_checks", "human"],
-    rechazar_cierre: [...hastaImplement, "checks", "review", "gate_close", "END"],
+    rechazar_cierre: [...hastaImplement, "checks", "review", "security", "gate_close", "END"],
   },
   full: {
     feliz,
-    corregir: [...hastaPlan, "plan", "ux", "triage", "gate_plan", "isolate", "implement", ...colaFeliz],
+    corregir: [...hastaPlan, "plan", "ux", "triage", "gate_plan", "isolate", "write_adr", "implement", ...colaFeliz],
     rechazar_plan: [...hastaPlan, "END"],
     violacion: [...hastaImplement, "escalate", "human", "implement", ...colaFeliz],
     agotado: [...hastaImplement, "checks", "retry_checks", "defer", "END"],
@@ -120,7 +129,7 @@ function pathFor(edge) {
   if (edge.from === "gate_plan" && edge.to === "plan") {
     return `M ${a.x} ${a.cy} C ${a.x - 46} ${a.cy}, ${b.x - 46} ${b.cy}, ${b.x} ${b.cy}`
   }
-  if (edge.from === "retry_checks" && edge.to === "implement" || edge.from === "retry_review" && edge.to === "implement") {
+  if (edge.from === "retry_checks" && edge.to === "implement" || edge.from === "retry_review" && edge.to === "implement" || edge.from === "retry_security" && edge.to === "implement") {
     return `M ${a.x + W} ${a.cy} C ${a.x + W + 36} ${a.cy}, 560 ${box("implement").cy}, ${box("implement").x + W} ${box("implement").cy}`
   }
   if (Math.abs(a.cx - b.cx) < 8) return `M ${a.cx} ${a.y + H} L ${b.cx} ${b.y}`
@@ -201,7 +210,7 @@ export default function LangGraphPage() {
         <li><i className="swatch" style={{ borderColor: "#0f766e", background: "#ccfbf1" }} /> nodo actual del recorrido</li>
       </ul>
       <div className="graphwrap">
-        <svg viewBox="0 0 580 940" role="img" aria-label="Grafo de LangGraph de una tarea">
+        <svg viewBox="0 0 580 1016" role="img" aria-label="Grafo de LangGraph de una tarea">
           <defs>
             <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
               <path d="M 0 0 L 10 5 L 0 10 z" fill="#78716c" />

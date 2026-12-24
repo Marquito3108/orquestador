@@ -208,7 +208,7 @@ def _scoped(tool: str, pattern: str) -> str:
 
 def grant_for(role: str, profile: ProjectProfile) -> ToolGrant:
     perms = profile.permissions
-    if role == "reviewer":  # sin herramientas: el orquestador le da el diff y el contexto
+    if role in ("reviewer", "security"):  # sin herramientas: el orquestador les da el diff y el contexto
         return ToolGrant()
     read = ["Read", "Grep", "Glob"]
     g = ToolGrant(tools=list(read),

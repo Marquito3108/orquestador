@@ -11,11 +11,14 @@ from rich.console import Console
 from rich.table import Table
 
 from . import profile as prof
-from .adr import AdrStore
+from . import adr as adr_mod
+from . import paths
+from .adr import AdrStore, ProjectAdrs
 from .db import Db
 from .errors import OrqError
 from . import tui
 from .graph import Ctx, autopilot, continue_full, mermaid, resume, start
+from . import workspace as ws
 from .init import DefaultsAsker, RichAsker, run_init
 from . import code_graph, lucene_index
 from .intake import take
@@ -69,7 +72,7 @@ def parser() -> argparse.ArgumentParser:
     tr_ = tsub.add_parser("report", help="evidencia de cierre [V]/[S]: comandos, ids trazados y qué quedó hecho")
     tr_.add_argument("task_id")
     tr_.add_argument("--json", action="store_true", help="la evidencia en JSON en vez de Markdown")
-    tc = tsub.add_parser("cancel", help="marca la tarea como aborted: run y gate ya no la reanudan")
+    tc = tsub.add_parser("cancel", help="marca la tarea como aborted, retira su worktree y ya no la reanuda")
     tc.add_argument("task_id")
     tc.add_argument("--reason", required=True)
 
@@ -124,12 +127,14 @@ def parser() -> argparse.ArgumentParser:
     ge.add_argument("hash")
     ge.add_argument("--plan-file", type=Path, required=True)
 
-    a = sub.add_parser("adr", help="ADR del orquestador")
+    a = sub.add_parser("adr", help="ADR: sin --project los de diseño del orquestador; con --project los del proyecto, que "
+                                   "viven en docs/adr de sus repos (ADR 0036)")
     asub = a.add_subparsers(dest="acmd", required=True)
     al = asub.add_parser("list")
-    al.add_argument("--project", help="decisiones del orquestador en ese proyecto (sin él: diseño del orquestador)")
-    an = asub.add_parser("new")
+    al.add_argument("--project", help="ADR del proyecto, leídos de la rama base de cada repo; sin él: diseño del orquestador")
+    an = asub.add_parser("new", help="escribe el ADR en el checkout del usuario (con --project) y lo deja sin commit")
     an.add_argument("--project")
+    an.add_argument("--component", help="con --project: componente-repo donde se guarda (por omisión, el principal)")
     an.add_argument("--title", required=True)
     an.add_argument("--context", required=True)
     an.add_argument("--decision", required=True)
@@ -140,6 +145,11 @@ def parser() -> argparse.ArgumentParser:
     ast.add_argument("number", type=int)
     ast.add_argument("status")
     ast.add_argument("--project")
+    am = asub.add_parser("migrate", help="copia al repo los ADR que un proyecto tenía en ORQ_HOME/adr/<slug> (antes del "
+                                        "ADR 0036); no hace commit")
+    am.add_argument("--project", required=True)
+    am.add_argument("--component", help="componente-repo de destino (por omisión, el principal)")
+    am.add_argument("--from", dest="source", type=Path, help="carpeta de origen (por omisión ORQ_HOME/adr/<slug>)")
 
     le = sub.add_parser("lessons", help="lecciones del proyecto: reglas que salieron de errores de los agentes")
     lsub = le.add_subparsers(dest="lcmd", required=True)
@@ -248,6 +258,8 @@ def _print_gate(gate: dict) -> None:
         console.print(f"  Revisión: {gate['review'].get('summary', '')}")
         for tid, v in (gate["review"].get("traces") or {}).items():
             console.print(f"    {tid}: {v['verdict']}" + (f" — {v['note']}" if v.get("note") else ""))
+    if gate.get("security"):
+        console.print(f"  Seguridad: {gate['security'].get('summary', '')}")
     if gate.get("changed"):
         console.print("  Cambios: " + ", ".join(gate["changed"]))
     if gate.get("gate") == "CIERRE" and gate.get("merge"):
@@ -272,7 +284,8 @@ def _show_profile(p: prof.ProjectProfile) -> None:
     console.print(f"  escritura {perms.write_paths}\n  protegido {perms.protected_paths}\n  secreto {perms.secret_paths}")
     console.print(f"  comandos {perms.allowed_commands} ({'con argumentos' if perms.command_prefixes else 'exactos'})")
     console.print(f"Modelos ({p.models.preset}): {p.models.runner} · plan {p.models.planner} · "
-                  f"po {p.models.po} · impl {p.models.implementer} · rev {p.models.reviewer}")
+                  f"po {p.models.po} · impl {p.models.implementer} · rev {p.models.reviewer} · "
+                  f"seg {p.models.security}")
     console.print(f"Límites: reintentos {p.gates.max_retries} · tareas automáticas por corrida {p.gates.max_auto_tasks} "
                   f"· timeout de comandos {p.gates.command_timeout_s}s")
     per_role = ", ".join(f"{k} {v}s" for k, v in p.models.timeouts.items())
@@ -298,6 +311,8 @@ def _show_profile(p: prof.ProjectProfile) -> None:
                       + (f"; ignore extra: {', '.join(cg.ignore)}" if cg.ignore else "") + ")")
     else:
         console.print("Mapa de código: no")
+    for line in ProjectAdrs(p).describe():
+        console.print(line)
 
 
 NO_AUTOSTART = {"tui", "graph"}
@@ -378,7 +393,7 @@ def _dispatch(args, db: Db) -> int:
     elif args.cmd == "gate":
         return _gate(args, db)
     elif args.cmd == "adr":
-        return _adr(args)
+        return _adr(args, db)
     elif args.cmd == "lessons":
         return _lessons(args)
     elif args.cmd == "graph":
@@ -468,8 +483,16 @@ def _task(args, db: Db) -> int:
             raise OrqError(f"la tarea {args.task_id} no tiene evidencia todavía: se escribe al cerrar (done o deferred)")
         print(f.read_text(encoding="utf-8"), flush=True)
     elif args.tcmd == "cancel":
+        before = db.task(args.task_id)["status"]
         db.cancel(args.task_id, args.reason)
         console.print(f"Tarea [bold]{args.task_id}[/] cancelada. run y gate ya no la reanudan.")
+        if before == "running":
+            console.print("El worktree se queda: esa corrida todavía lo está usando.")
+        else:
+            row = db.task(args.task_id)
+            profile = prof.load_slug(row["project"])
+            if ws.retire(profile, args.task_id):
+                console.print("Worktree retirado.")
     return 0
 
 
@@ -553,8 +576,37 @@ def _backlog(args, db: Db) -> int:
     return 0
 
 
-def _adr(args) -> int:
-    store = AdrStore.for_project(args.project) if getattr(args, "project", None) else AdrStore.orchestrator()
+def _adr(args, db: Db) -> int:
+    if not getattr(args, "project", None):
+        return _adr_orchestrator(args)
+    p = prof.load_slug(args.project)
+    index = ProjectAdrs(p)
+    if args.acmd == "list":
+        t = Table("ADR", "Estado", "Repo", "Título")
+        for a in index.list():
+            t.add_row(f"{a.number:04d}", a.status, a.component, a.title)
+        console.print(t)
+        for line in index.describe():
+            console.print(line)
+    elif args.acmd == "new":
+        loc = _adr_location(p, args.component)
+        n = index.next_number(db, task_id=f"cli {getpass.getuser()}")
+        a = AdrStore(loc.root / p.adr.dir, loc.component, f"{loc.rel}/").create(
+            args.title, args.context, args.decision, args.consequences, args.status, supersedes=args.supersedes, number=n)
+        console.print(f"ADR {a.number:04d} creado: {a.path}\nEstá sin commit: revísalo y confírmalo en {loc.name}.")
+    elif args.acmd == "status":
+        a = next((x for x in index.list(from_worktree=True) if x.number == args.number), None)
+        if a is None:
+            raise OrqError(f"no existe el ADR {args.number:04d} en los repos de {p.slug}")
+        a.path.write_text(adr_mod.set_status_text(a.path.read_text(encoding="utf-8"), args.status), encoding="utf-8")
+        console.print(f"ADR {a.number:04d} → {args.status} ({a.path}; sin commit)")
+    elif args.acmd == "migrate":
+        _adr_migrate(p, index, args)
+    return 0
+
+
+def _adr_orchestrator(args) -> int:
+    store = AdrStore.orchestrator()
     if args.acmd == "list":
         t = Table("ADR", "Estado", "Título")
         for a in store.list():
@@ -568,7 +620,49 @@ def _adr(args) -> int:
     elif args.acmd == "status":
         a = store.set_status(args.number, args.status)
         console.print(f"ADR {a.number:04d} → {a.status}")
+    elif args.acmd == "migrate":
+        raise OrqError("`adr migrate` necesita --project")
     return 0
+
+
+def _adr_location(p: prof.ProjectProfile, component: str | None):
+    if not component:
+        return adr_mod.primary_location(p)
+    loc = next((l for l in adr_mod.locations(p) if l.name == component), None)
+    if loc is None:
+        raise OrqError(f"{component!r} no es un componente con repo propio de {p.slug}")
+    return loc
+
+
+def _adr_migrate(p: prof.ProjectProfile, index: ProjectAdrs, args) -> None:
+    """Copia los ADR del almacén viejo al repo. No renumera: si un número ya existe en el repo, lo deja y avisa."""
+    source = args.source or paths.legacy_project_adr_dir(p.slug)
+    legacy = AdrStore(source).list()
+    if not legacy:
+        console.print(f"Nada que migrar en {source}")
+        return
+    loc = _adr_location(p, args.component)
+    dest = loc.root / p.adr.dir
+    dest.mkdir(parents=True, exist_ok=True)
+    existing = {a.number: a for a in index.list(from_worktree=True)}
+    copied, kept, differ = [], [], []
+    for a in legacy:
+        if a.number in existing:
+            have = existing[a.number]
+            (kept if have.status == a.status else differ).append((a, have))
+            continue
+        text = a.path.read_text(encoding="utf-8")
+        if not adr_mod.STATUS_LINE.search(text):
+            text = text.replace("\n", f"\n- Estado: {a.status}\n", 1)
+        (dest / a.path.name).write_text(text, encoding="utf-8")
+        copied.append(a)
+    console.print(f"Copiados a {dest}: {len(copied)}" + (" → " + ", ".join(f"{a.number:04d}" for a in copied) if copied else ""))
+    if kept:
+        console.print(f"Ya estaban en el repo con el mismo estado: {', '.join(f'{a.number:04d}' for a, _ in kept)}")
+    for a, have in differ:
+        console.print(f"[yellow]{a.number:04d}[/] está en {have.component} como {have.status} y en el almacén viejo como "
+                      f"{a.status}: decide a mano (orq adr status {a.number} {a.status} --project {p.slug})")
+    console.print(f"Sin commit: revisa {dest}, confírmalo y súbelo. Después renombra {source} para no volver a leerlo.")
 
 
 if __name__ == "__main__":

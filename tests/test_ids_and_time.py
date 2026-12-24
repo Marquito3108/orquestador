@@ -109,7 +109,8 @@ def test_t03_timeout_per_role(ctx_factory):
     ctx.db.create_task("TO3", "demo", "t", "req", "full")
     start(ctx, "TO3")
     limits = {c.role: c.timeout_s for c in ctx.runner.calls}
-    assert limits == {"explorer": 900, "planner": 900, "implementer": 2400, "reviewer": 300}
+    assert limits == {"explorer": 900, "planner": 900, "implementer": 2400, "reviewer": 300,
+                      "security": 900}
     with pytest.raises(Exception, match="roles desconocidos"):
         Models(timeouts={"arquitecto": 600})
     with pytest.raises(Exception, match="al menos 60"):

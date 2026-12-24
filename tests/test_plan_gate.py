@@ -71,7 +71,8 @@ def test_m03_opusplan_models_per_role(ctx_factory):
     ctx.db.create_task("M3", "demo", "t", "req", "full")
     assert start(ctx, "M3")["status"] == "done"
     assert {c.role: c.model for c in ctx.runner.calls} == {"explorer": "sonnet", "planner": "opus",
-                                                           "implementer": "sonnet", "reviewer": "sonnet"}
+                                                           "implementer": "sonnet", "reviewer": "sonnet",
+                                                           "security": "sonnet"}
 
 
 # ---------------------------------------------------------------- rechazar
@@ -274,7 +275,7 @@ def test_c01_chat_plan_supervised(ctx_factory, repo):
     assert res["gate"]["plan_by"] == "chat" and res["gate"]["plan"]["summary"] == "pensado en el chat"
     res = resume(ctx, "C1", approve(res))
     assert resume(ctx, "C1", approve(res))["status"] == "done"
-    assert roles(ctx) == ["implementer", "reviewer"]  # nunca se llamó al planificador
+    assert roles(ctx) == ["implementer", "reviewer", "security"]  # nunca se llamó al planificador
 
 
 def test_c02_chat_plan_cannot_skip_critical(ctx_factory):
