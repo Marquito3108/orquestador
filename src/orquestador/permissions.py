@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from functools import lru_cache
+from pathlib import Path
 
 from .detect import SECRET_DEFAULTS, Detection
 from .profile import Gates, Permissions, ProjectProfile
@@ -190,6 +191,7 @@ class ToolGrant:
     tools: list[str] = field(default_factory=list)
     allowed: list[str] = field(default_factory=list)
     disallowed: list[str] = field(default_factory=list)
+    dirs: list[str] = field(default_factory=list)  # carpetas fuera del worktree que el agente puede leer, nunca escribir
 
     @property
     def context_only(self) -> bool:
@@ -206,6 +208,20 @@ def _scoped(tool: str, pattern: str) -> str:
     return f"{tool}(./{p})"
 
 
+def _absolute(path: Path) -> str:
+    """Ruta absoluta como la escriben las reglas de Claude: `//c/ruta` en Windows, `//ruta` en lo demás."""
+    p = path.resolve().as_posix()
+    return f"//{p[0].lower()}{p[2:]}" if re.match(r"^[A-Za-z]:", p) else f"/{p}"
+
+
+def with_dirs(grant: ToolGrant, dirs: list[Path]) -> ToolGrant:
+    """El mismo permiso más carpetas de solo lectura fuera del worktree."""
+    rules = [_absolute(d) + "/**" for d in dirs]
+    return ToolGrant(tools=grant.tools, dirs=[str(d.resolve()) for d in dirs],
+                     allowed=grant.allowed + [f"{t}({r})" for r in rules for t in ("Read", "Grep", "Glob")],
+                     disallowed=grant.disallowed + [f"{t}({r})" for r in rules for t in ("Edit", "Write")])
+
+
 def grant_for(role: str, profile: ProjectProfile) -> ToolGrant:
     perms = profile.permissions
     if role in ("reviewer", "security"):  # sin herramientas: el orquestador les da el diff y el contexto
@@ -214,6 +230,10 @@ def grant_for(role: str, profile: ProjectProfile) -> ToolGrant:
     g = ToolGrant(tools=list(read),
                   allowed=[_scoped(t, p) for p in perms.read_paths for t in read],
                   disallowed=[_scoped(t, p) for p in perms.secret_paths for t in read])
+    src = profile.design.source
+    if src and not any(c == "." or c == src or c.startswith(src + "/") for c in profile.corpus):
+        # El diseño se lee de la versión exportada (ADR 0040), no de la carpeta viva ni de su código.
+        g.disallowed += [_scoped(t, f"{src}/**") for t in read]
     if perms.network:
         g.tools += ["WebFetch", "WebSearch"]
         g.allowed += ["WebFetch", "WebSearch"]

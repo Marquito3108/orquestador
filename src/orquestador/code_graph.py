@@ -93,7 +93,9 @@ def sync(profile: ProjectProfile, force: bool = False) -> dict:
     if not force and gj.is_file() and stamp.is_file() and stamp.read_text(encoding="utf-8").strip() == current:
         return _stats(gj) | {"path": str(gj), "skipped": False, "cached": True}
     py = ensure_tool()
-    with _temporary_ignore(root, ignore_lines(profile.code_graph)):
+    # El código del diseño de referencia no es del producto: si entra al mapa, el explorador lo propone (ADR 0040)
+    reference = [f"{profile.design.source}/"] if profile.design.source else []
+    with _temporary_ignore(root, ignore_lines(profile.code_graph) + reference):
         proc = _run(py, ["extract", str(root), "--code-only", "--no-cluster", "--out", str(out)], cwd=out)
     if proc.returncode != 0 and not gj.is_file():
         raise OrqError(f"graphify extract falló: {(proc.stderr or proc.stdout or '')[-800:]}")

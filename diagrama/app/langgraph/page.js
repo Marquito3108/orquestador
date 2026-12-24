@@ -27,9 +27,11 @@ const nodes = {
   retry_review: { x: 400, y: 722, kind: "cond", title: "retry_review", writes: ["retries", "feedback_hash", "retry_roles", "detail"], text: "Suma el mismo contador retries cuando la revisión no aprueba y rehace solo las zonas señaladas. El mismo fallo dos veces seguidas corta los reintentos." },
   security: { x: 28, y: 798, kind: "cond", title: "security", writes: ["security", "feedback", "cost_usd"], text: "Solo si review aprobó. Juzga el mismo diff por riesgos de construcción: autorización, secretos, inyección, datos sensibles, sesión y privilegios. Un hallazgo blocker o major rechaza." },
   retry_security: { x: 400, y: 798, kind: "cond", title: "retry_security", writes: ["retries", "feedback_hash", "retry_roles", "detail"], text: "Suma el mismo contador retries cuando seguridad no aprueba y rehace solo las zonas señaladas. El mismo fallo dos veces seguidas corta los reintentos." },
-  gate_close: { x: 28, y: 874, kind: "gate", title: "gate_close", writes: ["status", "detail", "accept_adr"], text: "Supervised hace interrupt() sobre diff_hash. Full aprueba solo, salvo que fusione a la base (merge_on_close) con plan de riesgo no bajo o tarea sin hecho = sí (huecos, ids sin verified, algo bloqueado): entonces espera a una persona, y gate continue no lo salta." },
-  defer: { x: 220, y: 874, kind: "end", title: "defer", writes: ["status", "detail", "evidence"], text: "Full, reintentos agotados. status deferred; el motivo queda en detail y en el backlog, y queda la evidencia. orq run la reabre en el mismo worktree con retries, huella y tope de tiempo en cero, y el implementador recibe el motivo." },
-  END: { x: 28, y: 950, kind: "end", title: "END", writes: ["status"], text: "El hilo termina. El último status queda en checkpoints.sqlite y en orq.db." },
+  visual: { x: 28, y: 874, kind: "cond", title: "visual", writes: ["visual", "feedback", "cost_usd"], text: "Solo si el perfil declara [design] y el plan toca pantallas. Corre el comando capture y compara cada captura con su referencia. Una pantalla sin referencia o sin capture se avisa y no se da por buena." },
+  retry_visual: { x: 400, y: 874, kind: "cond", title: "retry_visual", writes: ["retries", "feedback_hash", "retry_roles", "detail"], text: "Suma el mismo contador retries y regresa las diferencias al implementador. Agotados los intentos no tira la tarea: pasa a gate_close con las diferencias a la vista." },
+  gate_close: { x: 28, y: 950, kind: "gate", title: "gate_close", writes: ["status", "detail", "accept_adr"], text: "Supervised hace interrupt() sobre diff_hash. Full aprueba solo, salvo que fusione a la base (merge_on_close) con plan de riesgo no bajo o tarea sin hecho = sí (huecos, ids sin verified, algo bloqueado): entonces espera a una persona, y gate continue no lo salta." },
+  defer: { x: 220, y: 950, kind: "end", title: "defer", writes: ["status", "detail", "evidence"], text: "Full, reintentos agotados. status deferred; el motivo queda en detail y en el backlog, y queda la evidencia. orq run la reabre en el mismo worktree con retries, huella y tope de tiempo en cero, y el implementador recibe el motivo." },
+  END: { x: 28, y: 1026, kind: "end", title: "END", writes: ["status"], text: "El hilo termina. El último status queda en checkpoints.sqlite y en orq.db." },
 }
 
 const edges = [
@@ -61,21 +63,25 @@ const edges = [
   { from: "retry_review", to: "implement", kind: "cond", label: "quedan intentos", modes: ["supervised", "full"] },
   { from: "retry_review", to: "defer", kind: "cond", label: "agotados, full", modes: ["full"] },
   { from: "retry_review", to: "human", kind: "cond", label: "agotados", modes: ["supervised"] },
-  { from: "security", to: "gate_close", kind: "cond", label: "security.ok", modes: ["supervised", "full"] },
+  { from: "security", to: "visual", kind: "cond", label: "security.ok", modes: ["supervised", "full"] },
   { from: "security", to: "retry_security", kind: "cond", label: "no aprobó", modes: ["supervised", "full"] },
   { from: "retry_security", to: "implement", kind: "cond", label: "quedan intentos", modes: ["supervised", "full"] },
   { from: "retry_security", to: "defer", kind: "cond", label: "agotados, full", modes: ["full"] },
   { from: "retry_security", to: "human", kind: "cond", label: "agotados", modes: ["supervised"] },
+  { from: "visual", to: "gate_close", kind: "cond", label: "coincide / no aplica", modes: ["supervised", "full"] },
+  { from: "visual", to: "retry_visual", kind: "cond", label: "difiere", modes: ["supervised", "full"] },
+  { from: "retry_visual", to: "implement", kind: "cond", label: "quedan intentos", modes: ["supervised", "full"] },
+  { from: "retry_visual", to: "gate_close", kind: "cond", label: "agotados", modes: ["supervised", "full"] },
   { from: "gate_close", to: "finalize", kind: "cond", label: "approve", modes: ["supervised", "full"] },
   { from: "gate_close", to: "END", kind: "cond", label: "rejected", modes: ["supervised"] },
   { from: "defer", to: "END", kind: "fixed", modes: ["full"] },
   { from: "finalize", to: "END", kind: "fixed" },
 ]
 
-const feliz = ["START", "prepare", "explore", "plan", "ux", "triage", "gate_plan", "isolate", "write_adr", "implement", "checks", "review", "security", "gate_close", "finalize", "END"]
+const feliz = ["START", "prepare", "explore", "plan", "ux", "triage", "gate_plan", "isolate", "write_adr", "implement", "checks", "review", "security", "visual", "gate_close", "finalize", "END"]
 const hastaPlan = ["START", "prepare", "explore", "plan", "ux", "triage", "gate_plan"]
 const hastaImplement = ["START", "prepare", "explore", "plan", "ux", "triage", "gate_plan", "isolate", "write_adr", "implement"]
-const colaFeliz = ["checks", "review", "security", "gate_close", "finalize", "END"]
+const colaFeliz = ["checks", "review", "security", "visual", "gate_close", "finalize", "END"]
 
 const paths = {
   verify: {
@@ -87,7 +93,7 @@ const paths = {
     rechazar_plan: [...hastaPlan, "END"],
     violacion: [...hastaImplement, "human", "implement", ...colaFeliz],
     agotado: [...hastaImplement, "checks", "retry_checks", "human"],
-    rechazar_cierre: [...hastaImplement, "checks", "review", "security", "gate_close", "END"],
+    rechazar_cierre: [...hastaImplement, "checks", "review", "security", "visual", "gate_close", "END"],
   },
   full: {
     feliz,
@@ -129,7 +135,7 @@ function pathFor(edge) {
   if (edge.from === "gate_plan" && edge.to === "plan") {
     return `M ${a.x} ${a.cy} C ${a.x - 46} ${a.cy}, ${b.x - 46} ${b.cy}, ${b.x} ${b.cy}`
   }
-  if (edge.from === "retry_checks" && edge.to === "implement" || edge.from === "retry_review" && edge.to === "implement" || edge.from === "retry_security" && edge.to === "implement") {
+  if (edge.from === "retry_checks" && edge.to === "implement" || edge.from === "retry_review" && edge.to === "implement" || edge.from === "retry_security" && edge.to === "implement" || edge.from === "retry_visual" && edge.to === "implement") {
     return `M ${a.x + W} ${a.cy} C ${a.x + W + 36} ${a.cy}, 560 ${box("implement").cy}, ${box("implement").x + W} ${box("implement").cy}`
   }
   if (Math.abs(a.cx - b.cx) < 8) return `M ${a.cx} ${a.y + H} L ${b.cx} ${b.y}`
@@ -210,7 +216,7 @@ export default function LangGraphPage() {
         <li><i className="swatch" style={{ borderColor: "#0f766e", background: "#ccfbf1" }} /> nodo actual del recorrido</li>
       </ul>
       <div className="graphwrap">
-        <svg viewBox="0 0 580 1016" role="img" aria-label="Grafo de LangGraph de una tarea">
+        <svg viewBox="0 0 580 1092" role="img" aria-label="Grafo de LangGraph de una tarea">
           <defs>
             <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
               <path d="M 0 0 L 10 5 L 0 10 z" fill="#78716c" />

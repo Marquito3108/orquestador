@@ -72,6 +72,22 @@ def evidence_dir(slug: str) -> Path:
     return p
 
 
+def design_dir(slug: str) -> Path:
+    """Diseño de referencia exportado de una versión fija (ADR 0040), una carpeta por versión."""
+    p = home() / "design" / slug
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def captures_dir(slug: str, task_id: str) -> Path:
+    """Carpeta nueva para las capturas de una vuelta: las de vueltas anteriores se conservan."""
+    base = home() / "captures" / slug / task_id
+    base.mkdir(parents=True, exist_ok=True)
+    p = base / f"v{sum(1 for x in base.iterdir() if x.is_dir()) + 1}"
+    p.mkdir()
+    return p
+
+
 def logs_dir() -> Path:
     p = home() / "logs"
     p.mkdir(parents=True, exist_ok=True)

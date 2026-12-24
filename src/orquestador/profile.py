@@ -80,6 +80,7 @@ class Commands(_Model):
     audit: str | None = None   # auditoría de dependencias (npm audit, pip-audit…); consultiva por omisión
     setup: str | None = None   # levanta lo que las pruebas necesitan (BD, colas) antes de los checks; no es un check
     run: str | None = None
+    capture: str | None = None  # deja capturas de las pantallas pedidas para compararlas con el diseño (ADR 0040)
 
     def items(self) -> list[tuple[str, str]]:
         """Comandos de verificación que corre el orquestador, en orden."""
@@ -155,6 +156,7 @@ class Models(_Model):
     devops: str = "sonnet"      # solo infraestructura
     reviewer: str = "sonnet"
     security: str = "sonnet"    # revisa el diff por riesgos de construcción, después del revisor
+    visual: str = "sonnet"      # compara la pantalla construida con el diseño de referencia
     po: str = "sonnet"          # decide si una nota del backlog sigue abierta
     timeout_s: int = 1200              # tope por llamada de agente
     timeouts: dict[str, int] = {}      # tope propio por rol (p. ej. {implementer = 2400, reviewer = 600})
@@ -163,7 +165,8 @@ class Models(_Model):
     @field_validator("timeouts")
     @classmethod
     def _timeouts(cls, v: dict[str, int]) -> dict[str, int]:
-        roles = {"explorer", "planner", "ux", "implementer", "tester", "e2e", "devops", "reviewer", "security", "po"}
+        roles = {"explorer", "planner", "ux", "implementer", "tester", "e2e", "devops", "reviewer", "security", "visual",
+                 "po"}
         bad = [k for k in v if k not in roles]
         if bad:
             raise ValueError(f"roles desconocidos en timeouts: {bad} (usa {', '.join(sorted(roles))})")
@@ -317,6 +320,58 @@ class Adrs(_Model):
         return v
 
 
+class Design(_Model):
+    """Diseño de referencia (ADR 0040): qué carpeta, en qué versión fija y qué se toma de ella. Vacío = no hay."""
+    source: str = ""            # carpeta del diseño, relativa a la raíz del proyecto; puede ser su propio repo
+    ref: str = ""               # etiqueta o commit; una rama no vale porque se mueve
+    paths: list[str] = []       # qué se toma de esa versión (capturas, documentos), relativo a `source`
+    index: str = ""             # archivo que liga ids de pantalla con imágenes; vacío = el id va en el nombre del archivo
+    screen_pattern: str = ""    # expresión regular de los ids de pantalla
+    components: list[str] = []  # componentes a los que aplica; vacío = los que tienen interfaz
+
+    @field_validator("source", "index")
+    @classmethod
+    def _rel(cls, v: str) -> str:
+        return _relative(v, "design")
+
+    @field_validator("paths")
+    @classmethod
+    def _paths(cls, v: list[str]) -> list[str]:
+        return list(dict.fromkeys(p for raw in v if (p := _relative(raw, "design.paths"))))
+
+    @field_validator("ref")
+    @classmethod
+    def _ref(cls, v: str) -> str:
+        v = v.strip()
+        if v and not re.fullmatch(r"[A-Za-z0-9][\w./-]*", v):
+            raise ValueError(f"design.ref inválido: {v!r}")
+        return v
+
+    @field_validator("screen_pattern")
+    @classmethod
+    def _pattern(cls, v: str) -> str:
+        try:
+            if v and re.compile(v).match(""):
+                raise ValueError("design.screen_pattern coincide con un texto vacío")
+        except re.error as e:
+            raise ValueError(f"design.screen_pattern no es una expresión regular válida: {e}") from e
+        return v
+
+    @model_validator(mode="after")
+    def _complete(self):
+        missing = [k for k in ("ref", "paths", "screen_pattern") if self.source and not getattr(self, k)]
+        if missing:
+            raise ValueError(f"design.source necesita también {', '.join('design.' + m for m in missing)}")
+        return self
+
+
+def _relative(raw: str, label: str) -> str:
+    v = raw.replace("\\", "/").strip().removeprefix("./").rstrip("/")
+    if v.startswith(("/", ":")) or re.match(r"^[A-Za-z]:", v) or ".." in v.split("/") or v == ".":
+        raise ValueError(f"{label} debe ser una ruta relativa, dentro de la carpeta y sin '..': {raw!r}")
+    return v
+
+
 class ProjectProfile(_Model):
     version: int = 1
     name: str
@@ -339,6 +394,7 @@ class ProjectProfile(_Model):
     trace: Traceability = Traceability()
     quality: Quality = Quality()
     adr: Adrs = Adrs()
+    design: Design = Design()
 
     @field_validator("root")
     @classmethod
@@ -392,6 +448,13 @@ class ProjectProfile(_Model):
             raise ValueError("multi_repo requiere al menos un componente marcado como repo")
         if self.adr.primary and self.adr.primary not in [c.name for c in self.components if c.repo]:
             raise ValueError(f"adr.primary debe ser un componente con repo propio: {self.adr.primary!r}")
+        unknown = [n for n in self.design.components if n not in names]
+        if unknown:
+            raise ValueError(f"design.components no existen en el perfil: {unknown}")
+        src = self.design.source
+        inside = [c.name for c in self.components if src and (c.path == src or c.path.startswith(src + "/"))]
+        if inside:
+            raise ValueError(f"el diseño de referencia no se construye: quita del perfil los componentes {inside}")
         return self
 
     @property

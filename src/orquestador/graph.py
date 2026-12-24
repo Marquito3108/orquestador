@@ -2,7 +2,7 @@
 
   verify     : prepare -> plan -> triage -> finalize                      (solo analiza y propone; nada se escribe)
   supervised : prepare -> plan -> triage -> gate_plan(persona) -> isolate -> write_adr -> implement -> tester -> e2e -> devops
-               -> checks -> review -> security -> gate_close(persona)
+               -> checks -> review -> security -> visual -> gate_close(persona)
                -> finalize. Reintentos agotados o violación de permisos -> human (persona).
   full       : igual que supervised, pero los gates se aprueban solos. Preguntas, ADR y trabajo fuera de alcance van al
                backlog sin detenerse; reintentos agotados -> defer (backlog, la tarea queda `deferred`).
@@ -39,7 +39,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from . import code_graph, lessons, lucene_index, paths, po, prompts
+from . import code_graph, design, lessons, lucene_index, paths, po, prompts
 from . import trace as tr
 from . import workspace as ws
 from .adr import AdrStore, ProjectAdrs, clean_title, primary_location
@@ -47,7 +47,7 @@ from .db import TERMINAL, Db
 from .errors import AgentTimeout, OrqError
 from .jira import JiraClient
 from .owners import WRITERS, needs_ux, owner_of, split
-from .permissions import check_changes, grant_for, matches
+from .permissions import check_changes, grant_for, matches, with_dirs
 from .profile import CHECK_KINDS, Jira, ProjectProfile
 from .runner import AgentCall, Runner
 
@@ -89,6 +89,7 @@ class TaskState(TypedDict, total=False):
     checks: list[dict]
     review: dict
     security: dict
+    visual: dict | None        # comparación con el diseño de referencia; None = no aplica (ADR 0040)
     diff_hash: str
     feedback: str
     retries: int
@@ -204,6 +205,13 @@ def build(ctx: Ctx, checkpointer) -> Any:
     p = ctx.profile
     db = ctx.db
 
+    loaded: dict[str, design.Reference | None] = {}
+
+    def _reference() -> design.Reference | None:
+        if "ref" not in loaded:
+            loaded["ref"] = design.load(p)
+        return loaded["ref"]
+
     def _progress(task_id: str, message: str) -> None:
         db.event(task_id, "progress", message)
         if ctx.progress:
@@ -212,17 +220,25 @@ def build(ctx: Ctx, checkpointer) -> Any:
     def call(state: TaskState, role: str, prompt: str, schema: dict) -> tuple[dict, float]:
         tid, limit = state["task_id"], p.models.timeout_for(role)
         writes = role in WRITERS
-        lap = f"vuelta {state.get('retries', 0) + 1}/{p.gates.max_retries + 1}, " if writes or role in ("reviewer", "security") else ""
+        lap = (f"vuelta {state.get('retries', 0) + 1}/{p.gates.max_retries + 1}, "
+               if writes or role in ("reviewer", "security", "visual") else "")
         _progress(tid, f"{role} empieza ({lap}tope {limit}s)")
         prompt = lucene_index.attach(p, state.get("requirement", ""), prompt)
         if role == "explorer":
             prompt = code_graph.attach(p, state.get("requirement", ""), prompt)
+        ref = _reference()
+        block = prompts.design_block(role, p, ref, state.get("plan"))
+        grant = grant_for(role, p)
+        if block or role == "visual":
+            prompt += block
+            shots = (state.get("visual") or {}).get("out")
+            grant = with_dirs(grant, [ref.root] + ([Path(shots)] if shots else []))
         system = prompts.system_prompt(role, p)
         for extra in range(p.models.timeout_retries + 1):
             started = time.monotonic()
             try:
                 res = ctx.runner.run(AgentCall(role=role, prompt=prompt, system=system, cwd=Path(state["workdir"]),
-                                               grant=grant_for(role, p), model=getattr(p.models, role), schema=schema,
+                                               grant=grant, model=getattr(p.models, role), schema=schema,
                                                timeout_s=limit, task_id=tid))
                 db.add_active(tid, time.monotonic() - started)
                 break
@@ -247,6 +263,9 @@ def build(ctx: Ctx, checkpointer) -> Any:
 
     # ---------------------------------------------------------------- nodos
     def prepare(state: TaskState) -> dict:
+        ref = _reference()  # un diseño declarado que no se puede leer detiene la tarea aquí, antes de gastar
+        if ref:
+            _progress(state["task_id"], f"diseño {ref.ref} ({ref.commit[:8]}): {len(ref.screens)} pantallas")
         wd = ws.planning_dir(p)  # el planificador solo lee el proyecto original
         return {**wd.to_state(), "retries": 0, "feedback": "", "cost_usd": 0.0, "status": "running", "spawned": [],
                 "commits": [], "pushed": []}
@@ -314,23 +333,26 @@ def build(ctx: Ctx, checkpointer) -> Any:
             by = state.get("plan_by") or "chat"
             db.event(state["task_id"], "plan", f"plan de {by}: " + json.dumps(out, ensure_ascii=False)[:1900])
             return {**reset, "plan": out, "plan_hash": digest(out), "plan_by": by,
-                    "trace_gaps": tr.plan_gaps(req, out, p)}
+                    "trace_gaps": _gaps(req, out)}
         fb = state.get("plan_feedback", "")
         dossier = state.get("dossier") or None
         abierto = _open_work(db, p.slug, state["task_id"])
         prompt = (prompts.planner_revision_prompt(req, state["mode"], state["plan"], fb, dossier, abierto) if fb
                   else prompts.planner_prompt(req, state["mode"], dossier, tr.ids_in(req, p), abierto))
         out, cost = call(state, "planner", prompt, prompts.PLAN_SCHEMA)
-        gaps = tr.plan_gaps(req, out, p)
+        gaps = _gaps(req, out)
         if gaps:  # una sola vuelta automática: el planificador completa la traza antes de que nadie vea el plan
             _progress(state["task_id"], f"el plan deja {len(gaps)} id(s) sin cubrir; el planificador lo completa")
             out, cost = call({**state, "cost_usd": cost}, "planner",
                              prompts.planner_revision_prompt(req, state["mode"], out, prompts.gaps_feedback(gaps),
                                                              dossier, abierto),
                              prompts.PLAN_SCHEMA)
-            gaps = tr.plan_gaps(req, out, p)
+            gaps = _gaps(req, out)
         return {**reset, "plan": out, "plan_hash": digest(out), "plan_by": "planner", "cost_usd": cost,
                 "trace_gaps": gaps}
+
+    def _gaps(requirement: str, plan_: dict) -> list[str]:
+        return tr.plan_gaps(requirement, plan_, p) + design.unlisted(requirement, plan_, p)
 
     def ux(state: TaskState) -> dict:
         """Valida la interfaz del plan. Sin interfaz en el proyecto, no se llama a nadie."""
@@ -378,6 +400,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
         rounds = state.get("plan_rounds", 0)
         warns = critical_reasons(state["plan"], p) if not crit else []
         warns += [f"trazabilidad: {g}" for g in state.get("trace_gaps", [])]
+        warns += [f"diseño: {w}" for w in design.warnings(state["plan"], p, _reference())]
         ux_note = state.get("ux") or {}
         if ux_note.get("verdict") == "changes_needed":
             warns.append("UX pide cambios: " + (ux_note.get("summary") or ""))
@@ -465,7 +488,8 @@ def build(ctx: Ctx, checkpointer) -> Any:
                 changed = ws.changed_files(wd, baseline, p.workspace.ignore)
                 upd["changed"] = changed
                 mine = state.get("adr")
-                upd["violations"] = violations + check_changes(p.permissions, [f for f in changed if f != mine])
+                upd["violations"] = violations + check_changes(p.permissions, [f for f in changed if f != mine]) \
+                    + design.blocked_write(p, changed)
             return upd
         node.__name__ = "implement" if role == "implementer" else role
         return node
@@ -585,6 +609,68 @@ def build(ctx: Ctx, checkpointer) -> Any:
         roles = roles_for_findings(serious, state.get("plan", {})) if serious else None
         return _next_retry(state, state.get("feedback", ""), "seguridad no aprobada", roles)
 
+    def visual(state: TaskState) -> dict:
+        """Compara lo construido con el diseño de referencia (ADR 0040). Lo que no se pudo comparar se dice, no se aprueba."""
+        ref, pl = _reference(), state.get("plan", {})
+        pending = design.warnings(pl, p, ref)
+        screens = [s for s in pl.get("screens", []) if ref and ref.images(s)]
+        if not screens and not pending:
+            return {"visual": None}
+        result: dict = {"ref": ref.ref, "ok": True, "summary": "", "findings": [], "by_spec": [], "compared": [],
+                        "pending": pending, "out": ""}
+        comps = [c for c in design.touched(p, state.get("changed", [])) or design.components(p)
+                 if c.commands.capture and (Path(state["workdir"]) / c.path).is_dir()]
+        if screens and not comps:
+            pending += [f"{s}: ningún componente de interfaz tiene comando `capture`" for s in screens]
+        if not screens or not comps:
+            return {"visual": result}
+        out = paths.captures_dir(p.slug, state["task_id"])
+        result["out"] = str(out)
+        _progress(state["task_id"], f"captura {len(screens)} pantalla(s) para compararlas con el diseño")
+        started = time.monotonic()
+        reviewed = ws.file_diffs(_wd(state), state.get("changed", []))
+        for c in comps:
+            ok, why = ws.run_capture(p, Path(state["workdir"]), c, design.capture_env(screens, p.quality.viewports, out))
+            if not ok:
+                result["findings"].append({"severity": "major", "file": c.name, "message": f"no se pudo capturar: {why}"})
+        db.add_active(state["task_id"], time.monotonic() - started)
+        if ws.file_diffs(_wd(state), state.get("changed", [])) != reviewed:  # se commitea lo revisado, no otra cosa
+            result["findings"].append({"severity": "blocker", "file": ", ".join(c.name for c in comps),
+                                       "message": "el comando `capture` cambió archivos ya revisados"})
+        built = {s: [f.as_posix() for f in design.captures(out, s)] for s in screens}
+        result["findings"] += [{"severity": "major", "file": s, "message": "el comando `capture` no dejó imagen de esta pantalla"}
+                               for s in screens if not built[s]]
+        cost, approved, summaries = state.get("cost_usd", 0.0), True, []
+        for group in design.batches([s for s in screens if built[s]]):
+            sub = {**state, "cost_usd": cost, "visual": result}
+            res, cost = call(sub, "visual", prompts.visual_prompt(state["requirement"], pl, ref, {s: built[s] for s in group}),
+                             prompts.VISUAL_SCHEMA)
+            approved = approved and bool(res.get("approved"))
+            result["findings"] += res.get("findings", [])
+            result["by_spec"] += res.get("by_spec", [])
+            result["compared"] += [{"screen": s, "reference": ref.images(s), "built": built[s]} for s in group]
+            summaries.append(res.get("summary", ""))
+        serious = [f for f in result["findings"] if f.get("severity") in ("blocker", "major")]
+        result["summary"] = " | ".join(s for s in summaries if s)
+        result["ok"] = approved and not serious
+        fb = "" if result["ok"] else (
+            "Diferencias con el diseño de referencia:\n"
+            + ("\n".join(f"- [{f['severity']}] {f['file']}: {f['message']}" for f in serious) or result["summary"])
+            + "".join(f"\n- capturas de {s}: {', '.join(built[s])}" for s in screens if built[s]))
+        return {"visual": result, "feedback": fb, "cost_usd": cost}
+
+    def retry_visual(state: TaskState) -> dict:
+        found = _visual_open(state)
+        return _next_retry(state, "\n".join(found), "el diseño no coincide", ["implementer"])
+
+    def _visual_open(state: TaskState) -> list[str]:
+        """Lo que queda por resolver del diseño: diferencias graves y pantallas sin comparar."""
+        v = state.get("visual") or {}
+        serious = [f"{f['file']}: {f['message']}" for f in v.get("findings", []) if f.get("severity") in ("blocker", "major")]
+        if v and not v.get("ok") and not serious:
+            serious = [v.get("summary") or "el revisor visual no aprobó"]
+        return serious + list(v.get("pending", []))
+
     def escalate(state: TaskState) -> dict:
         """full: una violación de permisos es crítica. Se registra (una sola vez) antes de esperar a la persona."""
         for v in state.get("violations", []):
@@ -642,10 +728,12 @@ def build(ctx: Ctx, checkpointer) -> Any:
             po.admit(ctx, state["task_id"], "decision", f"No se pudo actualizar {key} en Jira", str(e))
 
     def _not_done(state: TaskState) -> list[str]:
-        """Lo que impide decir «hecho = sí» (ADR 0019): huecos de trazabilidad, ids sin `verified` y lo bloqueado."""
+        """Lo que impide decir «hecho = sí» (ADR 0019): huecos de trazabilidad, ids sin `verified`, lo bloqueado y el
+        diseño con diferencias o sin comparar (ADR 0040)."""
         return ([f"trazabilidad: {g}" for g in state.get("trace_gaps", [])]
                 + tr.unverified(state.get("plan", {}), state.get("review", {}).get("traces") or {})
-                + [f"bloqueado ({h['role']}): {b}" for h in state.get("handoff") or [] for b in h.get("blocked", [])])
+                + [f"bloqueado ({h['role']}): {b}" for h in state.get("handoff") or [] for b in h.get("blocked", [])]
+                + [f"diseño: {v}" for v in _visual_open(state)])
 
     def _close_needs_person(state: TaskState) -> bool:
         """full fusiona solo si el plan es de riesgo bajo y la tarea está hecha de verdad (ADR 0034). El resto espera la
@@ -680,9 +768,11 @@ def build(ctx: Ctx, checkpointer) -> Any:
                               "checks": [{**{k: c[k] for k in ("component", "kind", "cmd", "ok")},
                                           "advisory": bool(c.get("advisory"))} for c in state.get("checks", [])],
                               "warnings": _advisory_warnings(state) + [f"trazabilidad: {g}" for g in state.get("trace_gaps", [])]
-                              + [f"bloqueado ({h['role']}): {b}" for h in state.get("handoff", []) for b in h["blocked"]],
+                              + [f"bloqueado ({h['role']}): {b}" for h in state.get("handoff", []) for b in h["blocked"]]
+                              + [f"diseño: {v[:400]}" for v in _visual_open(state)],
                               "reason": _close_reason(state),
-                              "review": state["review"], "security": state.get("security")})
+                              "review": state["review"], "security": state.get("security"),
+                              "visual": state.get("visual")})
         ok, why = _decision_ok(decision, state["diff_hash"])
         if not ok:
             return {"status": "rejected", "detail": f"GATE-CIERRE: {why}"}
@@ -720,6 +810,9 @@ def build(ctx: Ctx, checkpointer) -> Any:
                 if c.get("advisory") and not c["ok"]:
                     po.admit(ctx, tid, "decision", f"{c['kind']} de {c['component']} con avisos: `{c['cmd']}`",
                              c.get("tail", "")[-3000:])
+            todo = _visual_open(state)
+            if todo:
+                po.admit(ctx, tid, "decision", f"Diseño por revisar: {len(todo)} punto(s)", "\n".join(f"- {t}" for t in todo))
         upd["evidence"] = _evidence(state, "done")
         changed = list(state.get("changed") or [])
         accepted = ws.accept_adrs(wd, state.get("accept_adr") or [], changed, p.adr.dir) if wd.isolated else []
@@ -839,7 +932,15 @@ def build(ctx: Ctx, checkpointer) -> Any:
         return "security" if state["review"]["ok"] else "retry_review"
 
     def after_security(state: TaskState) -> str:
-        return "gate_close" if state["security"]["ok"] else "retry_security"
+        return "visual" if state["security"]["ok"] else "retry_security"
+
+    def after_visual(state: TaskState) -> str:
+        v = state.get("visual")
+        return "gate_close" if not v or v["ok"] else "retry_visual"
+
+    def after_retry_visual(state: TaskState) -> str:
+        # Agotados los reintentos, la diferencia no tira la tarea: la decide una persona en el cierre (ADR 0040)
+        return "implement" if state["retries"] <= p.gates.max_retries else "gate_close"
 
     def after_human(state: TaskState) -> str:
         return END if state.get("status") == "aborted" else "implement"
@@ -854,6 +955,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
                      ("e2e", _write("e2e")), ("devops", _write("devops")),
                      ("checks", checks), ("retry_checks", retry_checks), ("review", review),
                      ("retry_review", retry_review), ("security", security), ("retry_security", retry_security),
+                     ("visual", visual), ("retry_visual", retry_visual),
                      ("escalate", escalate), ("human", human), ("defer", defer),
                      ("gate_close", gate_close), ("finalize", finalize)):
         g.add_node(name, fn)
@@ -874,8 +976,10 @@ def build(ctx: Ctx, checkpointer) -> Any:
     g.add_conditional_edges("retry_checks", after_retry, ["implement", "human", "defer"])
     g.add_conditional_edges("review", after_review, ["security", "retry_review"])
     g.add_conditional_edges("retry_review", after_retry, ["implement", "human", "defer"])
-    g.add_conditional_edges("security", after_security, ["gate_close", "retry_security"])
+    g.add_conditional_edges("security", after_security, ["visual", "retry_security"])
     g.add_conditional_edges("retry_security", after_retry, ["implement", "human", "defer"])
+    g.add_conditional_edges("visual", after_visual, ["gate_close", "retry_visual"])
+    g.add_conditional_edges("retry_visual", after_retry_visual, ["implement", "gate_close"])
     g.add_edge("escalate", "human")
     g.add_conditional_edges("human", after_human, ["implement", END])
     g.add_edge("defer", END)

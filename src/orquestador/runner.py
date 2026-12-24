@@ -22,7 +22,7 @@ FORBIDDEN_FLAGS = ("--dangerously-skip-permissions", "--allow-dangerously-skip-p
 
 @dataclass
 class AgentCall:
-    role: str  # explorer | planner | ux | implementer | tester | e2e | devops | reviewer | security | po
+    role: str  # explorer | planner | ux | implementer | tester | e2e | devops | reviewer | security | visual | po
     prompt: str
     system: str
     cwd: Path
@@ -62,6 +62,8 @@ class ClaudeRunner:
             argv += ["--allowedTools", ",".join(call.grant.allowed)]
         if call.grant.disallowed:
             argv += ["--disallowedTools", ",".join(call.grant.disallowed)]
+        for d in call.grant.dirs:
+            argv += ["--add-dir", d]
         assert not any(f in argv for f in FORBIDDEN_FLAGS)
         return argv
 
@@ -196,7 +198,7 @@ def _fake_noop(call: AgentCall) -> dict:
 
 DEFAULTS = {"explorer": _fake_explore, "planner": _fake_plan, "ux": _fake_ux, "po": _fake_po,
             "implementer": _fake_impl, "tester": _fake_noop, "e2e": _fake_noop, "devops": _fake_noop,
-            "reviewer": _fake_review, "security": _fake_review}
+            "reviewer": _fake_review, "security": _fake_review, "visual": _fake_review}
 
 
 def make_runner(profile: ProjectProfile) -> Runner:

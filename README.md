@@ -119,6 +119,7 @@ orq tui --autostart off              # no abrirlo automáticamente
 orq adr list                         # ADR del diseño del orquestador
 orq adr list --project mi-proyecto   # ADR del proyecto: dónde están, último número y qué falta por subir
 orq adr migrate --project mi-proyecto # una sola vez: copia al repo los ADR que había en ORQ_HOME/adr/<slug>
+orq design --project mi-proyecto     # diseño de referencia: versión, pantallas y cuáles no tienen imagen
 orq graph                            # grafo LangGraph en Mermaid
 orq map --project mi-proyecto        # mapa de código Graphify (bajo ORQ_HOME)
 orq map --project mi-proyecto --query "how does auth reach vacantes"
@@ -144,6 +145,8 @@ desactiva en el init, con `tui --autostart off`, `--no-tui` o `ORQ_NO_TUI=1`.
    corpus vacío. Si hay documentos y JDK, baja Lucene y construye el índice al terminar. Con el corpus propone los
    **prefijos de ids** de la spec a trazar, y cuáles son criterios que exigen prueba. Después pregunta lo de **calidad**
    que aplica al proyecto: idioma y tamaños si hay interfaz, backend real si hay backend, y qué comandos solo avisan.
+   Si hay interfaz, pregunta por el **diseño de referencia** (opcional): carpeta, etiqueta o commit, qué se toma de ella,
+   el índice de pantallas, el patrón de sus ids y el comando que captura lo construido.
 6. **Permisos**: perfil estricto, equilibrado o autónomo, más rutas de escritura, protegidas y secretas, comandos
    permitidos, red y modos permitidos.
 7. **Modelos**: motor (`claude`, o `fake` para ensayos sin costo) y preset por rol. Por omisión `opusplan`: Opus
@@ -183,6 +186,22 @@ Ver `docs/adr/` (ADR propios del orquestador). En resumen:
 - Los agentes se pasan el relevo: cada escritor recibe el contexto del explorador y lo que hicieron, verificaron y no
   pudieron los anteriores. Si un reintento repite el mismo fallo, se corta. Lo que el revisor rechaza queda como
   lección del proyecto para las siguientes tareas (`orq lessons`, ADR 0021).
+
+- `[design]` en el perfil declara un diseño de referencia (un prototipo, capturas) en una versión fija. Los agentes lo
+  siguen y al terminar se compara con lo construido; en reglas de negocio manda la spec (ADR 0040). Ejemplo:
+
+  ```toml
+  [design]
+  source = "prototipo"             # carpeta relativa a la raíz del proyecto; puede ser su propio repo
+  ref = "v1.0"                     # etiqueta o commit, nunca una rama
+  paths = ["entrega/capturas"]     # solo esto se entrega a los agentes: capturas y documentos, no código
+  index = "entrega/capturas/indice.md"   # una pantalla por línea: su id y sus imágenes
+  screen_pattern = 'SCR-\d+'
+  components = ["web"]
+  ```
+
+  Para comparar, el componente necesita `capture` en sus comandos. Recibe `ORQ_SCREENS` y `ORQ_WIDTHS` (separados por
+  coma) y `ORQ_OUT`, y deja ahí `<id>-<ancho>.png`.
 
 ## Pruebas
 

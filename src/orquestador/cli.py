@@ -20,7 +20,7 @@ from . import tui
 from .graph import Ctx, autopilot, continue_full, mermaid, resume, start
 from . import workspace as ws
 from .init import DefaultsAsker, RichAsker, run_init
-from . import code_graph, lucene_index
+from . import code_graph, design, lucene_index
 from .intake import take
 from .jira import JiraClient
 from .prompts import normalize_plan
@@ -160,6 +160,9 @@ def parser() -> argparse.ArgumentParser:
         if name == "add":
             lp.add_argument("text")
 
+    de = sub.add_parser("design", help="diseño de referencia del proyecto: versión, pantallas y cuáles no tienen imagen")
+    de.add_argument("--project")
+
     sub.add_parser("graph", help="grafo LangGraph en Mermaid")
 
     tu = sub.add_parser("tui", help="panel en vivo: tareas, gasto, gates, backlog y eventos")
@@ -237,6 +240,8 @@ def _print_plan(plan: dict) -> None:
         console.print(f"  → {f.get('title')}" + (" (requiere decisión)" if f.get("needs_decision") else ""))
     if plan.get("traces"):
         console.print("  Trazas: " + ", ".join(f"{t['id']}→{t.get('how')}" for t in plan["traces"]))
+    if plan.get("screens"):
+        console.print("  Pantallas: " + ", ".join(plan["screens"]))
     if plan.get("adr", {}).get("needed"):
         console.print(f"  ADR: {plan['adr'].get('title')}")
 
@@ -260,6 +265,12 @@ def _print_gate(gate: dict) -> None:
             console.print(f"    {tid}: {v['verdict']}" + (f" — {v['note']}" if v.get("note") else ""))
     if gate.get("security"):
         console.print(f"  Seguridad: {gate['security'].get('summary', '')}")
+    if gate.get("visual"):
+        v = gate["visual"]
+        console.print(f"  Diseño ({v['ref']}): {len(v['compared'])} pantalla(s) comparadas"
+                      + (f" — {v['summary']}" if v.get("summary") else "") + (f"\n    capturas en {v['out']}" if v.get("out") else ""))
+        for x in v.get("by_spec", []):
+            console.print(f"    por la spec: {x}")
     if gate.get("changed"):
         console.print("  Cambios: " + ", ".join(gate["changed"]))
     if gate.get("gate") == "CIERRE" and gate.get("merge"):
@@ -311,6 +322,9 @@ def _show_profile(p: prof.ProjectProfile) -> None:
                       + (f"; ignore extra: {', '.join(cg.ignore)}" if cg.ignore else "") + ")")
     else:
         console.print("Mapa de código: no")
+    d = p.design
+    console.print(f"Diseño de referencia: {d.source} en {d.ref} ({', '.join(c.name for c in design.components(p)) or 'sin componentes'})"
+                  if d.source else "Diseño de referencia: no")
     for line in ProjectAdrs(p).describe():
         console.print(line)
 
@@ -394,6 +408,8 @@ def _dispatch(args, db: Db) -> int:
         return _gate(args, db)
     elif args.cmd == "adr":
         return _adr(args, db)
+    elif args.cmd == "design":
+        return _design(args)
     elif args.cmd == "lessons":
         return _lessons(args)
     elif args.cmd == "graph":
@@ -573,6 +589,28 @@ def _backlog(args, db: Db) -> int:
         db.create_task(task_id, p.slug, item["title"], req, args.mode, parent=item["task_id"])
         db.resolve_backlog(args.item_id, f"convertido en {task_id}", status="promoted")
         console.print(f"Tarea [bold]{task_id}[/] creada ({args.mode}). Ejecuta: orq run {task_id}")
+    return 0
+
+
+def _design(args) -> int:
+    p = prof.load_slug(args.project)
+    ref = design.load(p)
+    if ref is None:
+        console.print(f"{p.slug} no declara diseño de referencia (bloque [design] del perfil)")
+        return 0
+    bare = [s for s in ref.screens.values() if not s.images]
+    console.print(f"Diseño {ref.ref} ({ref.commit[:12]}) en {ref.root}\n"
+                  f"Pantallas: {len(ref.screens)} · con imagen {len(ref.screens) - len(bare)} · sin imagen {len(bare)}")
+    for s in ref.screens.values():
+        console.print(f"  {s.id} {s.label}: {', '.join(s.images) or 'sin imagen de referencia'}", markup=False)
+    for x in ref.problems:
+        console.print(f"  ! {x}", markup=False)
+    comps = design.components(p)
+    for c in comps:
+        if not c.commands.capture:
+            console.print(f"  ! {c.name} no tiene comando `capture`: no se comparará lo construido", markup=False)
+    if not comps:
+        console.print("  ! ningún componente del perfil tiene interfaz: usa design.components", markup=False)
     return 0
 
 

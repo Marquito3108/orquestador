@@ -105,6 +105,10 @@ riesgos de construcción. Tú, en el chat, eres la parte que piensa:
 - Si una tarea se detiene con «el mismo fallo se repitió», no la reanudes igual: lee el fallo y propón al usuario una
   observación concreta (otra vía) o cancelarla.
 
+- Una advertencia `diseño: …` es una pantalla que difiere del diseño de referencia o que no se pudo comparar. Dila antes
+  de proponer aprobar, con la carpeta de capturas que muestra el gate; decide el usuario. `... design --project <p>`
+  muestra la versión, las pantallas y cuáles no tienen imagen.
+
 ## 6. Lecciones
 - `... lessons list --project <p>` muestra las reglas que dejó el revisor al rechazar cambios. Entran solas al prompt de
   los agentes. Si una está mal o ya no aplica, propón `lessons clear` y volver a agregar las buenas con

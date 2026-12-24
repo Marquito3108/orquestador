@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from . import lessons
+from . import design, lessons
 from .adr import ProjectAdrs
 from .owners import needs_ux
 from .permissions import agent_commands, commands_for, scope_command
@@ -24,6 +24,7 @@ PLAN_SCHEMA = {
         "questions": {"type": "array", "items": {"type": "string"}},
         "assumptions": {"type": "array", "items": {"type": "string"}},
         "remove": {"type": "array", "items": {"type": "string"}},
+        "screens": {"type": "array", "items": {"type": "string"}},  # ids de pantalla que toca (ADR 0040)
         "followups": {"type": "array", "items": {
             "type": "object", "additionalProperties": False,
             "required": ["title", "requirement", "needs_decision", "files"],
@@ -87,6 +88,15 @@ REVIEW_SCHEMA = {
     },
 }
 
+VISUAL_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["approved", "summary", "findings", "by_spec"],
+    "properties": {
+        "approved": {"type": "boolean"}, "summary": {"type": "string"},
+        "findings": REVIEW_SCHEMA["properties"]["findings"],
+        "by_spec": {"type": "array", "items": {"type": "string"}},  # diferencias que pide la spec: no son errores
+    },
+}
+
 WRITER_ROLES = ("implementer", "tester", "e2e", "devops")
 EXACT_COMMANDS = (
     "Tienes Edit, Write y Bash. Úsalos para leer, corregir y correr los comandos del perfil, "
@@ -147,6 +157,12 @@ ROLE_INTRO = {
                 "(autenticación, autorización, secretos, inyección, datos sensibles, sesión, privilegios y contratos "
                 "públicos). Aprueba solo si no hay hallazgos blocker ni major. Describe el riesgo y el arreglo; no "
                 "propongas exploits ni pruebas de ataque. `traces` y `lessons` van vacíos: son del revisor.",
+    "visual": "Eres el REVISOR VISUAL. Abres con Read las imágenes que te indican y comparas la pantalla construida con su "
+              "diseño de referencia, en el mismo ancho. No compares pixel a pixel: juzga estructura y orden de los "
+              "bloques, jerarquía (qué se ve primero), controles presentes, textos, iconos, estados y que nada se corte ni "
+              "se desborde. Los datos de ejemplo pueden ser otros. Es `major` lo que cambia cómo se entiende o se usa la "
+              "pantalla, o un control o bloque que falta o sobra; un ajuste de espaciado es `minor`. En `file` va el id de "
+              "la pantalla y en `message` qué se ve, qué se esperaba y dónde. No apruebes una imagen que no pudiste abrir.",
     "po": "Eres el PRODUCT OWNER. No escribes código y no decides si la tarea sigue. Antes de dejar una nota abierta en "
           "el backlog, consultas la solicitud y la fuente de verdad declarada. Los trozos del índice son la puerta de "
           "entrada: si no traen la regla, busca con Grep o Read en esos documentos los identificadores de spec que trae "
@@ -315,7 +331,7 @@ def planner_prompt(requirement: str, mode: str, dossier: dict | None = None, ids
 def gaps_feedback(gaps: list[str]) -> str:
     return ("El orquestador encontró huecos de trazabilidad en el plan. Corrígelos: cubre cada id (con su prueba si es "
             "criterio de aceptación, y el archivo de esa prueba en `files`) o márcalo `out_of_scope` con el motivo y una "
-            "pregunta o followup.\n" + "\n".join(f"- {g}" for g in gaps))
+            "pregunta o followup. Una pantalla se cubre listándola en `screens`.\n" + "\n".join(f"- {g}" for g in gaps))
 
 
 def po_prompt(requirement: str, kind: str, title: str, detail: str, source: str) -> str:
@@ -344,6 +360,48 @@ def po_prompt(requirement: str, kind: str, title: str, detail: str, source: str)
 def ux_prompt(requirement: str, plan: dict) -> str:
     return (f"{_req(requirement)}\n\n## Plan\n{json.dumps(plan, ensure_ascii=False, indent=2)}\n\n"
             "Juzga el plan. Responde con el JSON del esquema.")
+
+
+DESIGN_RULES = (
+    "La spec y el requerimiento mandan en reglas, datos, permisos y alcance. El diseño manda en presentación, navegación, "
+    "estados y textos que la spec no define. Si chocan, gana la spec. Reprodúcelo con los componentes, estilos y tokens que "
+    "ya usa este proyecto; no inventes datos ni reglas a partir de una imagen, y no tomes como requisito lo que solo existe "
+    "para la demostración (datos de ejemplo, controles de demo, avisos de algo pendiente de definir).")
+DESIGN_ROLES = ("explorer", "planner", "ux", "implementer", "e2e")
+MAX_DESIGN_SCREENS = 400
+
+
+def design_block(role: str, profile: ProjectProfile, ref: design.Reference | None, plan: dict | None = None) -> str:
+    """Diseño de referencia para el rol. Quien planea ve el catálogo; quien escribe, solo las pantallas del plan."""
+    if ref is None or role not in DESIGN_ROLES:
+        return ""
+    head = (f"\n\n## Diseño de referencia ({ref.ref}, solo lectura)\nCarpeta: {ref.root.as_posix()}\n{DESIGN_RULES}\n")
+    if role in ("explorer", "planner"):
+        rows = [f"- {s.id}: {s.label or '(sin nombre)'}" + ("" if s.images else " — sin imagen")
+                for s in list(ref.screens.values())[:MAX_DESIGN_SCREENS]]
+        if len(ref.screens) > MAX_DESIGN_SCREENS:
+            rows.append(f"(y {len(ref.screens) - MAX_DESIGN_SCREENS} más: búscalas con Grep en la carpeta)")
+        docs = f"Documentos: {', '.join(ref.docs[:40])}\n" if ref.docs else ""
+        ask = ("Lista en `screens` los ids de las pantallas que el cambio crea o modifica, y abre sus imágenes con Read antes "
+               "de planear. Si no toca ninguna, `screens` va vacío.\n" if role == "planner" else "")
+        return head + docs + ask + "Pantallas:\n" + "\n".join(rows)
+    screens = (plan or {}).get("screens", [])
+    rows = [f"- {s}: " + ", ".join((ref.root / i).as_posix() for i in ref.images(s)) for s in screens if ref.images(s)]
+    if not rows:
+        return ""
+    return head + "Abre con Read las imágenes de las pantallas de esta tarea antes de responder:\n" + "\n".join(rows)
+
+
+def visual_prompt(requirement: str, plan: dict, ref: design.Reference, built: dict[str, list[str]]) -> str:
+    rows = []
+    for screen, shots in built.items():
+        rows.append(f"### {screen}\nReferencia:\n"
+                    + "\n".join(f"- {(ref.root / i).as_posix()}" for i in ref.images(screen))
+                    + "\nConstruida:\n" + "\n".join(f"- {s}" for s in shots))
+    return (f"{_req(requirement)}\n\n## Plan aprobado\n{json.dumps(plan, ensure_ascii=False, indent=2)}\n\n"
+            f"## Precedencia\n{DESIGN_RULES}\nUna diferencia que pide el requerimiento o la spec va en `by_spec`, no en "
+            "`findings`.\n\n## Pantallas\n" + "\n\n".join(rows)
+            + "\n\nAbre todas las imágenes con Read, compara cada pantalla y responde con el JSON del esquema.")
 
 
 def _dossier_brief(dossier: dict | None) -> str:
@@ -472,7 +530,7 @@ def normalize_plan(plan: object) -> dict:
             raise OrqError(f"`traces`: `how` de {t['id']} debe ser {', '.join(TRACE_HOW)}")
     return {"summary": summary.strip(), "steps": strings("steps", required=True), "files": files, "remove": remove,
             "risk": risk, "questions": strings("questions"), "assumptions": strings("assumptions"),
-            "followups": cleaned,
+            "followups": cleaned, "screens": list(dict.fromkeys(s.upper() for s in strings("screens"))),
             "adr": {"needed": bool(adr.get("needed")), "title": str(adr.get("title", "")),
                     "context": str(adr.get("context", "")), "decision": str(adr.get("decision", "")),
                     "consequences": str(adr.get("consequences", ""))},

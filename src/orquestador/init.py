@@ -20,11 +20,11 @@ from .detect import Detection, detect
 from .errors import OrqError
 from .jira import JiraClient
 from .permissions import PROFILE_HELP, defaults
-from . import code_graph
+from . import code_graph, design
 from . import trace as tr
-from .owners import needs_ux
+from .owners import UI_KINDS, needs_ux
 from .profile import (ARCHITECTURES, CHECK_KINDS, MODE_HELP, MODEL_PRESET_HELP, MODEL_PRESETS, MODES,
-                      PERMISSION_PROFILES, Adrs, CodeGraph, Commands, Component, Jira, Models, Permissions, ProjectProfile,
+                      PERMISSION_PROFILES, Adrs, CodeGraph, Design, Commands, Component, Jira, Models, Permissions, ProjectProfile,
                       Quality, Traceability, Workspace, save, slugify)
 from .tui import save_settings, settings
 
@@ -112,7 +112,7 @@ def _ask_commands(ask: Asker, name: str, cur: Commands) -> Commands:
                     audit=q("audit", "dependencias vulnerables; consultivo; vacío = ninguno"),
                     setup=q("setup", "levanta BD o servicios antes de las pruebas, p. ej. docker compose up -d; "
                                      "vacío = ninguno"),
-                    run=cur.run)
+                    run=cur.run, capture=cur.capture)
 
 
 def _new_components(ask: Asker, languages: list[str]) -> list[Component]:
@@ -178,6 +178,34 @@ def _ask_quality(ask: Asker, console: Console, architecture: str, components: li
     return Quality(**q)
 
 
+def _ask_design(ask: Asker, console: Console, root: Path, architecture: str,
+                components: list[Component]) -> tuple[Design, list[Component]]:
+    """Diseño de referencia (ADR 0040). Solo si hay interfaz. El código del prototipo no se registra como componente."""
+    if not needs_ux(SimpleNamespace(architecture=architecture, components=components)):
+        return Design(), components
+    console.rule("[bold]Diseño de referencia")
+    console.print("  Si las pantallas ya están diseñadas (un prototipo, capturas), los agentes las siguen y al terminar se "
+                  "comparan con lo construido.")
+    source = ask.text("Carpeta del diseño, relativa a la raíz (vacío = no hay)", "")
+    if not source:
+        return Design(), components
+    d = Design(source=source, ref=ask.text("Etiqueta o commit del diseño (una rama no vale, porque se mueve)", ""),
+               paths=_csv(ask.text("Qué se toma de esa versión, relativo a esa carpeta (capturas y documentos, no código)", "")),
+               index=ask.text("Archivo que liga cada id de pantalla con sus imágenes (vacío = el id va en el nombre)", ""),
+               screen_pattern=ask.text("Expresión regular de los ids de pantalla", ""))
+    kept = [c for c in components if c.path != d.source and not c.path.startswith(d.source + "/")]
+    if len(kept) < len(components):
+        console.print("  El diseño no se construye: se quitó de los componentes.")
+    out = []
+    for c in kept:
+        if c.kind in UI_KINDS and not c.commands.capture:
+            cmd = ask.text(f"Comando que captura las pantallas de {c.name} (recibe ORQ_SCREENS, ORQ_WIDTHS y ORQ_OUT; "
+                           "vacío = no comparar)", "")
+            c = c.model_copy(update={"commands": c.commands.model_copy(update={"capture": cmd or None})})
+        out.append(c)
+    return d, out
+
+
 def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> ProjectProfile:
     root = root.resolve()
     if not root.is_dir():
@@ -226,6 +254,7 @@ def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> P
             raise OrqError(f"{java_why}. Instala un JDK 21 (java y javac) y vuelve a correr orq init")
     trace = _ask_trace(ask, console, root, corpus)
     quality = _ask_quality(ask, console, architecture, components)
+    ref_design, components = _ask_design(ask, console, root, architecture, components)
 
     console.rule("[bold]Permisos y modos")
     for k, v in MODE_HELP.items():
@@ -280,7 +309,7 @@ def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> P
                              architecture_notes=notes, languages=languages, components=components,
                              conventions=conventions, corpus=corpus, permissions=perms, models=models, gates=gates,
                              workspace=workspace, jira=jira, code_graph=cg, trace=trace, quality=quality,
-                             adr=adrs)
+                             adr=adrs, design=ref_design)
     path = save(profile)
     db = Db()
     try:
@@ -293,6 +322,13 @@ def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> P
         _install_lucene(profile, console)
     console.rule("[bold green]Listo")
     console.print(f"Perfil guardado en {path}")
+    try:
+        ref = design.load(profile)
+        if ref:
+            bare = sum(1 for s in ref.screens.values() if not s.images)
+            console.print(f"Diseño {ref.ref}: {len(ref.screens)} pantallas ({bare} sin imagen). Detalle: orq design --project {slug}")
+    except OrqError as e:
+        console.print(f"[yellow]Diseño de referencia:[/] {e}")
     for line in adr_mod.ProjectAdrs(profile).describe():
         console.print(line)
     if perms.git != "push_branch" and workspace.isolation != "in_place":

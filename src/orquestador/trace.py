@@ -234,7 +234,7 @@ def build_evidence(task: dict, state: dict) -> dict:
     return {"task": task, "generated": datetime.now().isoformat(timespec="seconds"), "rows": rows,
             "gaps": state.get("trace_gaps", []),
             "checks": [{k: c.get(k) for k in ("component", "kind", "cmd", "ok", "advisory")} for c in checks],
-            "commands_ok": commands_ok}
+            "commands_ok": commands_ok, "design": state.get("visual")}
 
 
 def render(ev: dict) -> str:
@@ -258,6 +258,13 @@ def render(ev: dict) -> str:
         lines.append("| - | - | - | - | el plan no trazó ids |")
     if ev["gaps"]:
         lines += ["", "## Huecos del plan", ""] + [f"- {g}" for g in ev["gaps"]]
+    d = ev.get("design")
+    if d:
+        lines += ["", f"## Diseño ({d['ref']})", ""]
+        lines += [f"- {c['screen']}: {len(c['built'])} captura(s) comparada(s) con {', '.join(f'`{r}`' for r in c['reference'])} [V]"
+                  for c in d["compared"]]
+        lines += [f"- [{f['severity']}] {f['file']}: {f['message']} [S]" for f in d["findings"]]
+        lines += [f"- Por la spec: {x} [S]" for x in d["by_spec"]] + [f"- Sin comparar: {x}" for x in d["pending"]]
     lines += ["", "«Hecho = sí» exige comandos en verde, la prueba citada (si el id pide prueba) y el veredicto `verified`."]
     return "\n".join(lines) + "\n"
 

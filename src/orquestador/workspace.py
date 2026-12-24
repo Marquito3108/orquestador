@@ -533,10 +533,10 @@ def push(wd: Workdir, remote: str, commits: list[dict]) -> list[str]:
 
 # ---------------------------------------------------------------- comandos del proyecto (los corre el orquestador)
 
-def _run(cmd: str, cwd: Path, timeout_s: int, kind: str) -> tuple[bool, int, str]:
+def _run(cmd: str, cwd: Path, timeout_s: int, kind: str, env: dict[str, str] | None = None) -> tuple[bool, int, str]:
     try:
         proc = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=timeout_s)
+                              errors="replace", timeout=timeout_s, env={**os.environ, **env} if env else None)
         return proc.returncode == 0, proc.returncode, proc.stdout + proc.stderr
     except subprocess.TimeoutExpired as e:
         partial = ""
@@ -563,6 +563,12 @@ def run_setup(profile: ProjectProfile, workdir: Path) -> list[dict]:
                            f"{out[-1500:]}")
         done.append({"component": comp.name, "kind": "setup", "cmd": cmd, "ok": True, "code": code, "tail": out[-500:]})
     return done
+
+
+def run_capture(profile: ProjectProfile, workdir: Path, comp: Component, env: dict[str, str]) -> tuple[bool, str]:
+    """Corre el comando `capture` del componente. El comando sabe qué ruta abre cada pantalla; aquí solo se le pide."""
+    ok, code, out = _run(comp.commands.capture or "", workdir / comp.path, profile.gates.command_timeout_s, "capture", env)
+    return ok, "" if ok else f"`{comp.commands.capture}` ({comp.name}) terminó con código {code}:\n{out[-1500:]}"
 
 
 def run_checks(profile: ProjectProfile, workdir: Path, kinds: tuple[str, ...]) -> list[dict]:
