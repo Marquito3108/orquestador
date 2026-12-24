@@ -11,7 +11,7 @@ Automatizadas: `tests/test_plan_gate.py` (runner fake, git real). Reales: con Cl
 |---|---|---|---|
 | M01 | `init --yes` | Preset `opusplan`: planificador `opus`, implementador y revisor `sonnet` | `test_m01_init_defaults_to_opusplan` |
 | M02 | Init eligiendo `opus`, `sonnet` o `personalizado` | Cada rol queda con su modelo; `show` dice el preset | `test_m02_init_model_presets` |
-| M03 | Tarea completa con opusplan | La llamada del planificador usa `opus`; la del implementador y la del revisor, `sonnet` | `test_m03_opusplan_models_per_role` |
+| M03 | Tarea completa con opusplan | La llamada del planificador usa `opus`; la del implementador, la del revisor y la de seguridad, `sonnet` | `test_m03_opusplan_models_per_role` |
 
 ## Rechazar el plan
 

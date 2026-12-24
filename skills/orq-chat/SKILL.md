@@ -29,7 +29,8 @@ seguir el avance ahí. Si no lo quiere: `... tui --autostart off`.
 ## 2. El chat trabaja en opusplan
 Opus piensa el plan; Sonnet hace el resto, repartido: un explorador lee el proyecto, un validador de UX juzga el plan si hay
 interfaz, y tras aprobarlo escriben por separado el implementador (código), el tester (pruebas), el de e2e y devops
-(infraestructura). Cada uno solo toca su zona. Tú, en el chat, eres la parte que piensa:
+(infraestructura). Cada uno solo toca su zona. El revisor juzga el diff y, si lo aprueba, el revisor de seguridad busca
+riesgos de construcción. Tú, en el chat, eres la parte que piensa:
 - Lee cada plan que llegue al GATE-PLAN como lo haría un arquitecto: alcance, archivos, riesgo, pruebas, supuestos.
 - Si está bien: propón aprobarlo. Si le falta algo: propón `revise` con observaciones concretas. Si es más rápido
   corregirlo tú: `... gate show <id> --json --out <plan.json>`, edítalo y propón `... gate edit <id> <hash8>

@@ -26,9 +26,11 @@ PLAN_SCHEMA = {
             "properties": {"title": {"type": "string"}, "requirement": {"type": "string"},
                            "needs_decision": {"type": "boolean"},
                            "files": {"type": "array", "items": {"type": "string"}}}}},
-        "adr": {"type": "object", "additionalProperties": False, "required": ["needed", "title", "context", "decision"],
+        "adr": {"type": "object", "additionalProperties": False,
+                "required": ["needed", "title", "context", "decision", "consequences"],
                 "properties": {"needed": {"type": "boolean"}, "title": {"type": "string"},
-                               "context": {"type": "string"}, "decision": {"type": "string"}}},
+                               "context": {"type": "string"}, "decision": {"type": "string"},
+                               "consequences": {"type": "string"}}},
     },
 }
 IMPL_SCHEMA = {
@@ -78,7 +80,9 @@ ROLE_INTRO = {
     "planner": "Eres el PLANIFICADOR. No escribes código: produces un plan mínimo y verificable a partir del contexto del "
                "explorador. Lista en `files` TODOS los archivos que se crearán o modificarán, incluidas las pruebas "
                "(`tests/`, `*.spec.*`, `*.test.*`) y la infraestructura (Docker, CI, Terraform) si el cambio las toca. "
-               "Marca `adr.needed` si el plan toma una decisión de arquitectura.",
+               "Marca `adr.needed` si el plan toma una decisión de arquitectura. El título del ADR va sin número y sin "
+               "la marca ADR: el orquestador asigna el número. Si `needed` es verdadero, `consequences` describe los "
+               "efectos de la decisión; no lo dejes vacío.",
     "ux": "Eres el VALIDADOR DE UX. No escribes código. Juzga el plan desde quien usa la interfaz: flujos, estados vacíos, "
           "errores y accesibilidad. `changes_needed` solo si el plan deja la interfaz rota o incompleta.",
     "implementer": "Eres el IMPLEMENTADOR. Aplica el plan aprobado con el cambio mínimo, SOLO en los archivos de código que "
@@ -93,6 +97,10 @@ ROLE_INTRO = {
               "No toques código de aplicación ni ejecutes git.",
     "reviewer": "Eres el REVISOR. No tienes herramientas: juzga el diff con el plan, las convenciones y el resultado de los "
                 "comandos. Aprueba solo si el cambio cumple el requerimiento sin hallazgos blocker ni major.",
+    "security": "Eres el REVISOR DE SEGURIDAD. No tienes herramientas: juzga el diff por riesgos de construcción "
+                "(autenticación, autorización, secretos, inyección, datos sensibles, sesión, privilegios y contratos "
+                "públicos). Aprueba solo si no hay hallazgos blocker ni major. Describe el riesgo y el arreglo; no "
+                "propongas exploits ni pruebas de ataque.",
     "po": "Eres el PRODUCT OWNER. No escribes código y no decides si la tarea sigue. Antes de dejar una nota abierta en "
           "el backlog, consultas la solicitud y la fuente de verdad declarada. Los trozos del índice son la puerta de "
           "entrada: si no traen la regla, busca con Grep o Read en esos documentos los identificadores de la nota "
@@ -313,7 +321,8 @@ def normalize_plan(plan: object) -> dict:
             "risk": risk, "questions": strings("questions"), "assumptions": strings("assumptions"),
             "followups": cleaned,
             "adr": {"needed": bool(adr.get("needed")), "title": str(adr.get("title", "")),
-                    "context": str(adr.get("context", "")), "decision": str(adr.get("decision", ""))}}
+                    "context": str(adr.get("context", "")), "decision": str(adr.get("decision", "")),
+                    "consequences": str(adr.get("consequences", ""))}}
 
 
 def implementer_prompt(requirement: str, plan: dict, feedback: str = "") -> str:
@@ -340,3 +349,10 @@ def reviewer_prompt(requirement: str, plan: dict, diff: str, checks: list[dict],
                 "Revisa lo visible; no los rechaces solo por el recorte.\n")
     return (f"{_req(requirement)}\n\n## Plan aprobado\n{json.dumps(plan, ensure_ascii=False, indent=2)}\n\n"
             f"## Comandos ejecutados por el orquestador\n{chk}\n{scope}{clip}\n## Diff\n```diff\n{diff}\n```")
+
+
+def security_prompt(requirement: str, plan: dict, diff: str, checks: list[dict], part: tuple[int, int] = (1, 1),
+                    part_files: list[str] | None = None, all_files: list[str] | None = None,
+                    clipped: list[str] | None = None) -> str:
+    """Mismo material que el revisor: el juicio de seguridad mira el diff, el plan y los comandos."""
+    return reviewer_prompt(requirement, plan, diff, checks, part, part_files, all_files, clipped)

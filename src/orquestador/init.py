@@ -191,9 +191,12 @@ def run_init(root: Path, ask: Asker, console: Console, force: bool = False) -> P
     if preset == "personalizado":
         roles = (ask.text("Modelo del planificador", "opus"), ask.text("Modelo del implementador", "sonnet"),
                  ask.text("Modelo del revisor", "sonnet"))
+        security = ask.text("Modelo de seguridad", "sonnet")
     else:
         roles = MODEL_PRESETS[preset]
-    models = Models(runner=runner, planner=roles[0], implementer=roles[1], reviewer=roles[2])  # type: ignore[arg-type]
+        security = roles[2]
+    models = Models(runner=runner, planner=roles[0], implementer=roles[1], reviewer=roles[2],
+                    security=security)  # type: ignore[arg-type]
 
     workspace, perms = _ask_git(ask, console, det, root, components, perms)
     adrs = _ask_adr(ask, console, root, components)

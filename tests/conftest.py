@@ -95,7 +95,7 @@ def ctx_factory(repo):
 
 def plan(**kw) -> dict:
     base = {"summary": "s", "steps": ["paso"], "files": ["nuevo.py"], "risk": "low", "questions": [], "assumptions": [],
-            "followups": [], "adr": {"needed": False, "title": "", "context": "", "decision": ""}}
+            "followups": [], "adr": {"needed": False, "title": "", "context": "", "decision": "", "consequences": ""}}
     base.update(kw)
     return base
 

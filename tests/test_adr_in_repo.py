@@ -2,7 +2,7 @@
 import pytest
 from conftest import git, make_profile, plan, writer
 
-from orquestador.adr import ProjectAdrs, parse, primary_location, set_status_text
+from orquestador.adr import ProjectAdrs, clean_title, file_name, parse, primary_location, render, set_status_text
 from orquestador.db import Db
 from orquestador.graph import resume, start
 from orquestador.profile import Adrs, Component, Workspace
@@ -71,7 +71,8 @@ def test_project_adrs_are_the_union_of_every_repo(tmp_path):
 
 
 def _adr_task(ctx_factory, **kw):
-    ctx = ctx_factory({"planner": plan(adr={"needed": True, "title": "Usar Redis", "context": "c", "decision": "d"}),
+    ctx = ctx_factory({"planner": plan(adr={"needed": True, "title": "ADR 0001: Usar Redis", "context": "c",
+                                            "decision": "d", "consequences": "La sesión lee Redis por un puerto."}),
                        "implementer": writer()}, **kw)
     ctx.db.create_task("R1", "demo", "Cache", "req", "supervised")
     res = start(ctx, "R1")
@@ -87,8 +88,28 @@ def test_supervised_adr_travels_with_the_task_branch_and_is_accepted(ctx_factory
     res = resume(ctx, "R1", {"decision": "approve", "hash": res["gate"]["hash"][:8], "by": "persona",
                              "accept_adr": [ADR]})
     assert res["status"] == "done" and res["values"]["adr"] == ADR
-    assert "- Estado: aceptado" in git(repo, "show", f"orq/R1:{ADR}")
+    shown = git(repo, "show", f"orq/R1:{ADR}")
+    assert "- Estado: aceptado" in shown
+    assert "# 0001. Usar Redis" in shown
+    assert "Redis por un puerto." in shown
+    assert "## Consecuencias" in shown
     assert not (repo / ADR).exists()  # el checkout del usuario no se toca
+
+
+@pytest.mark.parametrize("title, cleaned", [
+    ("ADR 0088: Sesión de nivel persona", "Sesión de nivel persona"),
+    ("0092 Responsable de la vacante", "Responsable de la vacante"),
+    ("ADR 0091 propuesto: CrearCuenta sin cuenta", "CrearCuenta sin cuenta"),
+    ("ADR 0093 (actualización, sigue propuesto): segundos restantes", "segundos restantes"),
+    ("Usar Redis", "Usar Redis"),
+])
+def test_title_drops_the_number_the_orchestrator_already_assigns(title, cleaned):
+    assert clean_title(title) == cleaned
+    assert file_name(92, title) == f"0092-{file_name(92, cleaned)[5:]}"
+    text = render(92, title, "c", "d", "e")
+    assert text.startswith(f"# 0092. {cleaned}\n")
+    assert "## Consecuencias\n\ne\n" in text
+    assert "\n-\n" not in text.split("## Consecuencias", 1)[1]
 
 
 def test_orchestrator_adr_is_not_a_permission_violation(ctx_factory):

@@ -60,9 +60,9 @@ PERMISSION_PROFILES = ("estricto", "equilibrado", "autonomo")
 GitPolicy = Literal["none", "local_commit", "push_branch"]
 
 
-def slugify(text: str) -> str:
+def slugify(text: str, limit: int = 40) -> str:
     s = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode().lower()
-    return re.sub(r"[^a-z0-9]+", "-", s).strip("-")[:40].strip("-") or "proyecto"
+    return re.sub(r"[^a-z0-9]+", "-", s).strip("-")[:limit].strip("-") or "proyecto"
 
 
 class _Model(BaseModel):
@@ -147,6 +147,7 @@ class Models(_Model):
     e2e: str = "sonnet"
     devops: str = "sonnet"      # solo infraestructura
     reviewer: str = "sonnet"
+    security: str = "sonnet"    # revisa el diff por riesgos de construcción, después del revisor
     po: str = "sonnet"          # decide si una nota del backlog sigue abierta
     timeout_s: int = 1200
 

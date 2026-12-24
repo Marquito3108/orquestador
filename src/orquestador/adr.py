@@ -29,6 +29,12 @@ STATUS_LINE = re.compile(r"^(?P<pre>[ \t]*-?[ \t]*\**Estado\**[ \t]*:[ \t]*\**)(
                          re.M | re.I)
 SUPERSEDES_LINE = re.compile(r"^[ \t]*-?[ \t]*Sustituye a:[ \t]*0*(\d+)", re.M | re.I)
 TITLE_LINE = re.compile(r"^#\s+(?:ADR\s*)?(?:\d{4}\s*[.:·-]\s*)?(?:ADR\s*\d{4}\s*[.:·-]\s*)?(.+?)\s*$", re.M | re.I)
+# El planificador a veces mete el número en el título ("ADR 0092: …", "0092 Responsable…"). El orquestador ya
+# pone el número en el archivo y en el encabezado: si no se quita, queda duplicado.
+_TITLE_PREFIX = re.compile(
+    r"^(?:ADR[\s._-]*)?\d{1,4}(?:\s*\([^)]*\))?\s*(?:propuesto|aceptado|rechazado|sustituido)?\s*[.:·\-–]?\s*",
+    re.I,
+)
 
 
 @dataclass
@@ -68,12 +74,25 @@ def render(number: int, title: str, context: str, decision: str, consequences: s
     meta = [f"- Estado: {status}", f"- Fecha: {date.today().isoformat()}", f"- Origen: {origin}"]
     if supersedes:
         meta.append(f"- Sustituye a: {supersedes:04d}")
-    return (f"# {number:04d}. {title}\n\n" + "\n".join(meta) + "\n\n## Contexto\n\n" + context.strip()
-            + "\n\n## Decisión\n\n" + decision.strip() + "\n\n## Consecuencias\n\n" + (consequences.strip() or "-") + "\n")
+    heading = clean_title(title)
+    body = consequences.strip()
+    return (f"# {number:04d}. {heading}\n\n" + "\n".join(meta) + "\n\n## Contexto\n\n" + context.strip()
+            + "\n\n## Decisión\n\n" + decision.strip() + "\n\n## Consecuencias\n\n" + body + "\n")
+
+
+def clean_title(title: str) -> str:
+    """Título sin el número ni la marca ADR: el orquestador los pone al escribir."""
+    text = (title or "").strip()
+    for _ in range(3):
+        nxt = _TITLE_PREFIX.sub("", text, count=1).strip()
+        if nxt == text:
+            break
+        text = nxt
+    return text or (title or "").strip() or "decision"
 
 
 def file_name(number: int, title: str) -> str:
-    return f"{number:04d}-{slugify(title)}.md"
+    return f"{number:04d}-{slugify(clean_title(title), 72)}.md"
 
 
 def _read_dir(directory: Path, component: str = ".", rel_prefix: str = "") -> list[Adr]:

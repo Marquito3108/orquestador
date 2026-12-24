@@ -240,6 +240,8 @@ def _print_gate(gate: dict) -> None:
         console.print(f"  {'✔' if c['ok'] else '✘'} {c['component']} {c['kind']}: {c['cmd']}")
     if gate.get("review"):
         console.print(f"  Revisión: {gate['review'].get('summary', '')}")
+    if gate.get("security"):
+        console.print(f"  Seguridad: {gate['security'].get('summary', '')}")
     if gate.get("changed"):
         console.print("  Cambios: " + ", ".join(gate["changed"]))
     if gate.get("gate") == "CIERRE" and gate.get("merge"):
@@ -264,7 +266,8 @@ def _show_profile(p: prof.ProjectProfile) -> None:
     console.print(f"  escritura {perms.write_paths}\n  protegido {perms.protected_paths}\n  secreto {perms.secret_paths}")
     console.print(f"  comandos {perms.allowed_commands} ({'con argumentos' if perms.command_prefixes else 'exactos'})")
     console.print(f"Modelos ({p.models.preset}): {p.models.runner} · plan {p.models.planner} · "
-                  f"po {p.models.po} · impl {p.models.implementer} · rev {p.models.reviewer}")
+                  f"po {p.models.po} · impl {p.models.implementer} · rev {p.models.reviewer} · "
+                  f"seg {p.models.security}")
     console.print(f"Límites: reintentos {p.gates.max_retries} · tareas automáticas por corrida {p.gates.max_auto_tasks} "
                   f"· timeout de comandos {p.gates.command_timeout_s}s")
     push = (f"sube a {p.workspace.remote} en {', '.join(perms.push_modes)}" if perms.git == "push_branch"

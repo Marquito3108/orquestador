@@ -22,7 +22,7 @@ FORBIDDEN_FLAGS = ("--dangerously-skip-permissions", "--allow-dangerously-skip-p
 
 @dataclass
 class AgentCall:
-    role: str  # planner | implementer | reviewer
+    role: str  # explorer | planner | ux | implementer | tester | e2e | devops | reviewer | security | po
     prompt: str
     system: str
     cwd: Path
@@ -165,7 +165,7 @@ class FakeRunner:
 def _fake_plan(call: AgentCall) -> dict:
     return {"summary": "Plan de ensayo (runner fake)", "steps": ["Crear ORQ_FAKE.md con el requerimiento"],
             "files": ["ORQ_FAKE.md"], "risk": "low", "questions": [], "assumptions": [], "followups": [],
-            "adr": {"needed": False, "title": "", "context": "", "decision": ""}}
+            "adr": {"needed": False, "title": "", "context": "", "decision": "", "consequences": ""}}
 
 
 def _fake_impl(call: AgentCall) -> dict:
@@ -195,7 +195,7 @@ def _fake_noop(call: AgentCall) -> dict:
 
 DEFAULTS = {"explorer": _fake_explore, "planner": _fake_plan, "ux": _fake_ux, "po": _fake_po,
             "implementer": _fake_impl, "tester": _fake_noop, "e2e": _fake_noop, "devops": _fake_noop,
-            "reviewer": _fake_review}
+            "reviewer": _fake_review, "security": _fake_review}
 
 
 def make_runner(profile: ProjectProfile) -> Runner:
