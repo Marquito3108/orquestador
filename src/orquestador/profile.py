@@ -282,6 +282,7 @@ class Quality(_Model):
     viewports: list[int] = []                   # anchos (px) que el e2e recorre; vacío = los que el producto soporte
     ui_language: str = ""                       # idioma de la interfaz; vacío = el que ya usa el proyecto
     advisory_checks: list[str] = ["audit"]      # sus fallos se reportan pero no provocan reintentos
+    require_axe: bool = False                  # exigir axe en cada pantalla del contrato de diseño
 
     @field_validator("viewports")
     @classmethod
@@ -328,8 +329,10 @@ class Design(_Model):
     index: str = ""             # archivo que liga ids de pantalla con imágenes; vacío = el id va en el nombre del archivo
     screen_pattern: str = ""    # expresión regular de los ids de pantalla
     components: list[str] = []  # componentes a los que aplica; vacío = los que tienen interfaz
+    preflight_screen: str = ""  # ID de pantalla que el adaptador puede abrir en el commit base
+    capture_static_dir: str = "public"  # directorio servido en / por el servidor de captura
 
-    @field_validator("source", "index")
+    @field_validator("source", "index", "capture_static_dir")
     @classmethod
     def _rel(cls, v: str) -> str:
         return _relative(v, "design")

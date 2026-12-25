@@ -75,17 +75,32 @@ def test_waiting_gate_and_rejected_close_keep_the_worktree(ctx_factory, repo):
     assert (tree("W5") / "nuevo.py").is_file()
 
 
-def test_cancel_retires_an_idle_worktree(ctx_factory, repo):
+@pytest.mark.parametrize("discard", [False, True])
+def test_cancel_only_discards_a_dirty_worktree_when_explicit(ctx_factory, repo, discard):
     ctx = ctx_factory({"planner": plan(), "implementer": writer(),
                        "reviewer": {"approved": False, "summary": "no", "findings": []}})
     ctx.db.create_task("W6", "demo", "t", "req", "full")
     assert start(ctx, "W6")["status"] == "deferred"
     assert tree("W6").is_dir()
     from orquestador.cli import main
-    assert main(["task", "cancel", "W6", "--reason", "ya no sigue"]) == 0
+    flags = ["--discard-worktree"] if discard else []
+    assert main(["task", "cancel", "W6", "--reason", "ya no sigue", *flags]) == 0
     assert ctx.db.task("W6")["status"] == "aborted"
-    assert not tree("W6").exists()
+    assert tree("W6").exists() is not discard
+    if not discard:
+        assert (tree("W6") / "nuevo.py").is_file()
     assert "orq/W6" in branches(repo, "W6")
+
+
+def test_cancel_retires_a_clean_checkout_without_discard(ctx_factory):
+    from orquestador import workspace
+    from orquestador.cli import main
+
+    ctx = ctx_factory()
+    ctx.db.create_task("W-clean", "demo", "t", "req", "full")
+    workspace.isolate(ctx.profile, "W-clean", ["app.py"])
+    assert main(["task", "cancel", "W-clean", "--reason", "ya no sigue"]) == 0
+    assert not tree("W-clean").exists()
 
 
 def test_retire_unlinks_node_modules_without_touching_the_project(ctx_factory, repo):

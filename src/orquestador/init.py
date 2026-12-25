@@ -171,6 +171,7 @@ def _ask_quality(ask: Asker, console: Console, architecture: str, components: li
         sizes = ask.text("Anchos de pantalla (px) que recorre el e2e, separados por coma (vacío = los que el producto "
                          "soporte)", "360, 768, 1440" if web else "")
         q["viewports"] = [int(x) for x in _csv(sizes)]
+        q["require_axe"] = ask.confirm("¿El proyecto exige accesibilidad automática en todas las pantallas?", False)
     if backend and (ui or any(c.commands.e2e for c in components)):
         q["real_backend_e2e"] = ask.confirm("¿Las e2e corren contra el backend real (sin simular la API propia)?", True)
     adv = _csv(ask.text(f"Comandos que solo avisan sin bloquear ({', '.join(CHECK_KINDS)})", "audit"))
@@ -192,15 +193,16 @@ def _ask_design(ask: Asker, console: Console, root: Path, architecture: str,
     d = Design(source=source, ref=ask.text("Etiqueta o commit del diseño (una rama no vale, porque se mueve)", ""),
                paths=_csv(ask.text("Qué se toma de esa versión, relativo a esa carpeta (capturas y documentos, no código)", "")),
                index=ask.text("Archivo que liga cada id de pantalla con sus imágenes (vacío = el id va en el nombre)", ""),
-               screen_pattern=ask.text("Expresión regular de los ids de pantalla", ""))
+               screen_pattern=ask.text("Expresión regular de los ids de pantalla", ""),
+               preflight_screen=ask.text("ID de la pantalla conocida para probar capture en la base", ""),
+               capture_static_dir=ask.text("Carpeta del componente que el servidor de captura sirve en /", "public"))
     kept = [c for c in components if c.path != d.source and not c.path.startswith(d.source + "/")]
     if len(kept) < len(components):
         console.print("  El diseño no se construye: se quitó de los componentes.")
     out = []
     for c in kept:
         if c.kind in UI_KINDS and not c.commands.capture:
-            cmd = ask.text(f"Comando que captura las pantallas de {c.name} (recibe ORQ_SCREENS, ORQ_WIDTHS y ORQ_OUT; "
-                           "vacío = no comparar)", "")
+            cmd = ask.text(f"Comando que captura las pantallas de {c.name} (contrato en docs/capture-adapter-contract.md)", "")
             c = c.model_copy(update={"commands": c.commands.model_copy(update={"capture": cmd or None})})
         out.append(c)
     return d, out

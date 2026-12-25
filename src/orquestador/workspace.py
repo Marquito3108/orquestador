@@ -122,7 +122,8 @@ def components_for(profile: ProjectProfile, files: list[str]) -> tuple[list[Comp
     return list(hit.values()), orphans
 
 
-def isolate(profile: ProjectProfile, task_id: str, plan_files: list[str]) -> Workdir:
+def isolate(profile: ProjectProfile, task_id: str, plan_files: list[str], *,
+            base_commits: dict[str, str] | None = None) -> Workdir:
     """Copia de trabajo de la tarea, creada DESPUÉS de aprobar el plan (el planificador lee el proyecto original)."""
     root = profile.root_path
     iso = profile.workspace.isolation
@@ -130,9 +131,12 @@ def isolate(profile: ProjectProfile, task_id: str, plan_files: list[str]) -> Wor
         return Workdir(root)
     dest = paths.worktrees_dir(profile.slug) / task_id
     branch = branch_name(task_id)
+    pinned = base_commits or {}
     if iso == "worktree":
         base = profile.workspace.base_branch or current_branch(root)
-        _add_worktree(root, dest, branch, base)
+        _add_worktree(root, dest, branch, pinned.get(".", base))
+        if "." in pinned and git(dest, "rev-parse", "HEAD").strip() != pinned["."]:
+            raise OrqError(f"{dest} no está en la base de diseño verificada ({pinned['.']})")
         _link_dependencies(profile, dest, profile.components)
         return Workdir(dest, [Repo(".", str(root), branch, base)])
     comps, orphans = components_for(profile, plan_files)
@@ -145,7 +149,9 @@ def isolate(profile: ProjectProfile, task_id: str, plan_files: list[str]) -> Wor
     for c in comps:
         source = root / c.path
         base = profile.workspace.base_branch or current_branch(source)
-        _add_worktree(source, dest / c.path, branch, base)
+        _add_worktree(source, dest / c.path, branch, pinned.get(c.path, base))
+        if c.path in pinned and git(dest / c.path, "rev-parse", "HEAD").strip() != pinned[c.path]:
+            raise OrqError(f"{dest / c.path} no está en la base de diseño verificada ({pinned[c.path]})")
         repos.append(Repo(c.path, str(source), branch, base))
     _link_dependencies(profile, dest, comps)
     return Workdir(dest, repos)
@@ -481,7 +487,25 @@ def _discover(profile: ProjectProfile, dest: Path) -> Workdir:
     return Workdir(dest, repos)
 
 
-def retire(profile: ProjectProfile, task_id: str, wd: Workdir | None = None) -> bool:
+def dirty_worktrees(profile: ProjectProfile, task_id: str, wd: Workdir | None = None) -> list[str]:
+    dest = task_worktree(profile.slug, task_id)
+    if not dest.exists():
+        return []
+    wd = wd if wd and wd.isolated else _discover(profile, dest)
+    dirty = [r.rel for r in wd.repos if (dest / r.rel).is_dir()
+             and git(dest / r.rel, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none").strip()]
+    repo_paths = {dest / r.rel for r in wd.repos}
+    # En multi_repo también puede haber un archivo de trabajo al lado de los repos.
+    if dest not in repo_paths:
+        parents = {parent for child in repo_paths for parent in child.parents if parent.is_relative_to(dest)}
+        for parent in parents:
+            if parent.is_dir():
+                dirty.extend(str(child.relative_to(dest)) for child in parent.iterdir()
+                             if child not in repo_paths and child not in parents)
+    return dirty
+
+
+def retire(profile: ProjectProfile, task_id: str, wd: Workdir | None = None, *, discard: bool = True) -> bool:
     """Quita el checkout de una tarea que ya no se va a reanudar. La rama `orq/<tarea>` se conserva.
 
     Primero suelta los enlaces a `node_modules` del checkout principal. `git worktree remove` no debe
@@ -497,6 +521,8 @@ def retire(profile: ProjectProfile, task_id: str, wd: Workdir | None = None) -> 
         wd = _discover(profile, dest)
     if not wd.repos:
         raise OrqError(f"no encontré el repo del worktree {dest}")
+    if not discard and dirty_worktrees(profile, task_id, wd):
+        return False
     unlink_links(dest)
     for repo in wd.repos:
         target = dest if repo.rel == "." else dest / repo.rel
@@ -504,7 +530,8 @@ def retire(profile: ProjectProfile, task_id: str, wd: Workdir | None = None) -> 
         if not source.is_dir():
             raise OrqError(f"el repo original no está: {source}")
         if target.exists():
-            proc = subprocess.run(["git", "worktree", "remove", "--force", str(target)], cwd=source,
+            flags = ["--force"] if discard else []
+            proc = subprocess.run(["git", "worktree", "remove", *flags, str(target)], cwd=source,
                                   capture_output=True, text=True, encoding="utf-8", errors="replace")
             if proc.returncode != 0 and target.exists():
                 raise OrqError(f"no se pudo retirar {target}: {proc.stderr.strip() or proc.stdout.strip()}")
@@ -566,7 +593,7 @@ def run_setup(profile: ProjectProfile, workdir: Path) -> list[dict]:
 
 
 def run_capture(profile: ProjectProfile, workdir: Path, comp: Component, env: dict[str, str]) -> tuple[bool, str]:
-    """Corre el comando `capture` del componente. El comando sabe qué ruta abre cada pantalla; aquí solo se le pide."""
+    """Ejecuta el adaptador de captura con el contrato preparado por capture_flow."""
     ok, code, out = _run(comp.commands.capture or "", workdir / comp.path, profile.gates.command_timeout_s, "capture", env)
     return ok, "" if ok else f"`{comp.commands.capture}` ({comp.name}) terminó con código {code}:\n{out[-1500:]}"
 
@@ -584,6 +611,15 @@ def run_checks(profile: ProjectProfile, workdir: Path, kinds: tuple[str, ...]) -
             if kind not in kinds:
                 continue
             ok, code, out = _run(cmd, cwd, profile.gates.command_timeout_s, kind)
-            results.append({"component": comp.name, "kind": kind, "cmd": cmd, "ok": ok, "code": code,
-                            "tail": out[-3000:], "advisory": kind in advisory})
+            result = {"component": comp.name, "kind": kind, "cmd": cmd, "ok": ok, "code": code,
+                      "tail": out[-3000:], "advisory": kind in advisory}
+            if kind == "e2e":
+                # El resumen de un runner puede quedar fuera de la cola (por ejemplo, después hay logs de teardown).
+                clean = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", out)
+                result["skipped"] = bool(re.search(
+                    r"\b(?:[1-9]\d*\s+(?:skipped|pending|todo)|no tests (?:were )?found)\b", clean, re.I))
+                result["executed"] = bool(re.search(r"\b[1-9]\d*\s+(?:passed|passing)\b", clean, re.I))
+            if not ok and kind in ("test", "e2e"):
+                result["diagnostic_log"] = out[-32000:]
+            results.append(result)
     return results

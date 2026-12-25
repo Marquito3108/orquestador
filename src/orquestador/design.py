@@ -23,6 +23,7 @@ from .errors import OrqError
 from .owners import UI_KINDS, is_infra, is_test
 from .permissions import matches
 from .profile import Component, ProjectProfile
+from .screen_contract import ids as planned_ids
 
 IMAGES = (".png", ".jpg", ".jpeg", ".webp")
 IMAGE_TOKEN = re.compile(r"[^\s|`()\[\]\"'<>,;]+\.(?:png|jpe?g|webp)", re.I)
@@ -191,7 +192,7 @@ def unlisted(requirement: str, plan: dict, profile: ProjectProfile) -> list[str]
     """Lo que el planificador puede corregir: pantallas del requerimiento que el plan no lista."""
     if not profile.design.source:
         return []
-    listed = {s.upper() for s in plan.get("screens", [])}
+    listed = set(planned_ids(plan))
     listed |= {str(t.get("id", "")).upper() for t in plan.get("traces", []) if t.get("how") == "out_of_scope"}
     return [f"{s}: la pantalla está en el requerimiento y el plan no la lista en `screens`"
             for s in ids_in(requirement, profile) if s not in listed]
@@ -201,7 +202,7 @@ def warnings(plan: dict, profile: ProjectProfile, ref: Reference | None) -> list
     """Lo que nadie puede dar por bueno: pantallas sin referencia y cambios de interfaz sin pantallas declaradas."""
     if ref is None:
         return []
-    screens = [s.upper() for s in plan.get("screens", [])]
+    screens = planned_ids(plan)
     out = [f"{s}: sin imagen de referencia en el diseño {ref.ref}" for s in screens if not ref.images(s)]
     if not screens:
         out += [f"el plan cambia {c.name} y no lista pantallas en `screens`: no se comparará con el diseño"

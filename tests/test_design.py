@@ -8,7 +8,7 @@ from conftest import git, make_profile, plan, writer
 from pydantic import ValidationError
 from rich.console import Console
 
-from orquestador import code_graph, design, paths, prompts
+from orquestador import capture_flow, code_graph, design, paths, prompts
 from orquestador.cli import main
 from orquestador.errors import OrqError
 from orquestador.graph import resume, start
@@ -19,16 +19,14 @@ from orquestador.runner import AgentCall, ClaudeRunner
 
 REAL_SYNC = code_graph.sync  # el conftest lo sustituye en cada prueba
 PNG = b"\x89PNG\r\n\x1a\n"
-OK = {"approved": True, "summary": "igual", "findings": [], "by_spec": []}
-CAPTURE = ("import os,pathlib\n"
-           "for s in os.environ['ORQ_SCREENS'].split(','):\n"
-           "    for w in os.environ['ORQ_WIDTHS'].split(','):\n"
-           "        pathlib.Path(os.environ['ORQ_OUT'], f'{s}-{w}.png').write_bytes(b'x')\n")
+OK = {"approved": True, "summary": "igual", "findings": [], "by_spec": [],
+      "reviewed": ["SCR-1-1440.png", "SCR-1-360.png"]}
+CAPTURE = "ok"
 
 
 def differs(message="falta el buscador", severity="major"):
-    return {"approved": severity == "minor", "summary": "difiere", "by_spec": [],
-            "findings": [{"severity": severity, "file": "SCR-1", "message": message}]}
+    return {**OK, "approved": severity == "minor", "summary": "difiere",
+            "findings": [{"severity": severity, "file": "SCR-1", "message": message, "confirmed": True}]}
 
 
 @pytest.fixture
@@ -56,25 +54,72 @@ def proto(repo) -> Path:
 
 def spec(**kw) -> Design:
     return Design(**{"source": "prototipo", "ref": "v1", "paths": ["entrega"], "index": "entrega/indice.md",
-                     "screen_pattern": r"SCR-\d+", **kw})
+                     "screen_pattern": r"SCR-\d+", "preflight_screen": "SCR-1", **kw})
 
 
 @pytest.fixture
-def designed(ctx_factory, proto, tmp_path):
-    """Contexto con diseño declarado. `capture` es el texto de un script, o None si el proyecto no tiene el comando."""
+def designed(ctx_factory, proto, monkeypatch):
+    """Contexto con diseño declarado y un adaptador simulado para las pruebas del grafo."""
     def make(scripts=None, capture=CAPTURE, retries=1, merge=False, **kw):
-        ctx = ctx_factory({"planner": plan(files=["app.py"], screens=["SCR-1"]), "implementer": writer("app.py"),
-                           "visual": OK, **(scripts or {})})
-        script = tmp_path / "capture.py"
-        script.write_text(capture or "", encoding="utf-8")
+        user_scripts = scripts or {}
+        # Convert any screen string to a compliant screen dict
+        def make_compliant_screens(screens):
+            out = []
+            for s in screens:
+                if isinstance(s, dict):
+                    out.append(s)
+                elif isinstance(s, str):
+                    out.append({
+                        "id": s,
+                        "route": "/" + s.lower().replace("_", "-"),
+                        "state": "default",
+                        "widths": [360, 1440],
+                        "axe": False
+                    })
+            return out
+
+        # Deep copy or update screens in user_scripts
+        final_scripts = {}
+        for role, stub in {"planner": plan(files=["app.py"], screens=["SCR-1"]), "implementer": writer("app.py"),
+                           "visual": OK, **user_scripts}.items():
+            if isinstance(stub, dict) and "screens" in stub:
+                stub = {**stub, "screens": make_compliant_screens(stub["screens"])}
+            final_scripts[role] = stub
+
+        ctx = ctx_factory(final_scripts)
         comp = Component(name="web", path=".", kind="frontend",
-                         commands=Commands(capture=f'"{sys.executable}" "{script}"' if capture else None))
+                         commands=Commands(capture="fixture-capture" if capture else None,
+                                           e2e=f'"{sys.executable}" -c "print(\'1 passed\')"'))
         p = ctx.profile
         ctx.profile = p.model_copy(update={
             "components": [comp], "design": spec(**kw), "gates": p.gates.model_copy(update={"max_retries": retries}),
             "quality": p.quality.model_copy(update={"viewports": [360, 1440]}),
             "workspace": p.workspace.model_copy(update={"merge_on_close": merge})})
         save(ctx.profile)
+
+        def preflight(profile, ref):
+            if not capture:
+                raise OrqError("falta capture")
+            return {".": git(profile.root_path, "rev-parse", "HEAD").strip()}
+
+        def take(profile, cwd, plan_, changed, out):
+            if capture == "error":
+                raise OrqError("código 3")
+            if capture == "missing":
+                raise OrqError("no dejó imagen")
+            if capture == "mutates":
+                (cwd / "app.py").write_text("otra cosa", encoding="utf-8")
+            built = {}
+            for case in plan_["screens"]:
+                built[case["id"]] = []
+                for w in sorted(case["widths"], key=str):
+                    shot = out / f"{case['id']}-{w}.png"
+                    shot.write_bytes(PNG)
+                    built[case["id"]].append(shot.as_posix())
+            return built
+
+        monkeypatch.setattr(capture_flow, "preflight", preflight)
+        monkeypatch.setattr(capture_flow, "capture_task", take)
         return ctx
     return make
 
@@ -162,8 +207,8 @@ def test_p04_screen_without_reference_is_warned_never_approved(designed):
     ctx = designed({"planner": plan(files=["app.py"], screens=["SCR-2"])})
     res = run(ctx, "supervised", "cambia SCR-2")
     assert any("SCR-2: sin imagen de referencia" in w for w in res["gate"]["warnings"])
-    res = approve(ctx, res)
-    assert res["gate"]["gate"] == "CIERRE" and any("SCR-2" in w for w in res["gate"]["warnings"])
+    with pytest.raises(OrqError, match="contrato de diseño"):
+        approve(ctx, res)
     assert "visual" not in roles(ctx)
 
 
@@ -269,29 +314,42 @@ def test_c05_full_without_merge_closes_and_leaves_it_in_the_backlog(designed):
     assert any(r["title"].startswith("Diseño por revisar") and "buscador" in r["detail"] for r in rows)
 
 
-def test_c06_minor_or_spec_differences_do_not_block(designed):
-    ctx = designed({"visual": {**differs("4 px de más", "minor"), "by_spec": ["SCR-1: la spec quita el filtro"]}})
+def test_c06_minor_differences_block_auto_merge_without_reassignment(designed):
+    ctx = designed({"visual": {**differs("4 px de más", "minor"), "by_spec": ["SCR-1: la spec quita el filtro"]}}, merge=True)
     res = run(ctx)
-    assert res["status"] == "done" and res["values"]["visual"]["ok"] and roles(ctx).count("implementer") == 1
+    assert res["gate"]["gate"] == "CIERRE" and not res["values"]["visual"]["ok"] and roles(ctx).count("implementer") == 1
 
 
-@pytest.mark.parametrize(("script", "expected"), [("raise SystemExit(3)", "código 3"), ("pass", "no dejó imagen")])
+def test_unconfirmed_major_with_missing_comparison_is_not_sent_to_implementation(designed):
+    review = {**differs(), "reviewed": ["SCR-1-360.png"]}
+    review["findings"][0]["confirmed"] = False
+    ctx = designed({"visual": review}, merge=True)
+    closed = run(ctx)
+    assert closed["gate"]["gate"] == "CIERRE"
+    assert ["SCR-1-1440.png: comparación no acreditada"] == closed["values"]["visual"]["pending"]
+    assert roles(ctx).count("implementer") == 1
+
+
+@pytest.mark.parametrize(("script", "expected"), [("error", "código 3"), ("missing", "no dejó imagen")])
 def test_c07_capture_that_fails_or_leaves_nothing_is_not_a_pass(designed, script, expected):
     ctx = designed(capture=script, retries=0)
-    v = run(ctx)["values"]["visual"]
-    assert not v["ok"] and expected in str(v["findings"]) and "visual" not in roles(ctx)
+    with pytest.raises(OrqError, match=expected):
+        run(ctx)
+    assert roles(ctx).count("implementer") == 1 and "visual" not in roles(ctx)
 
 
 def test_c08_capture_cannot_change_what_was_reviewed(designed):
-    ctx = designed(capture=CAPTURE + "pathlib.Path('app.py').write_text('otra cosa')\n", retries=0)
-    assert "ya revisados" in str(run(ctx)["values"]["visual"]["findings"])
+    ctx = designed(capture="mutates", retries=0)
+    with pytest.raises(OrqError, match="diff revisado"):
+        run(ctx)
+    assert "visual" not in roles(ctx)
 
 
 def test_c09_without_capture_command_it_says_so(designed):
     ctx = designed(capture=None)
-    res = run(ctx)
-    assert res["status"] == "done" and "capture" in res["values"]["visual"]["pending"][0]
-    assert "visual" not in roles(ctx)
+    with pytest.raises(OrqError, match="preflight: falta capture"):
+        run(ctx)
+    assert roles(ctx) == []
 
 
 def test_c10_many_screens_go_in_groups():
@@ -324,7 +382,8 @@ def test_n03_block_is_checked_against_the_profile_and_survives_saving(designed, 
 
 
 def test_n04_edited_plan_keeps_its_screens():
-    assert prompts.normalize_plan(plan(screens=["scr-1", "SCR-1"]))["screens"] == ["SCR-1"]
+    case = {"id": "SCR-1", "route": "/list", "state": "lista", "widths": [360], "axe": False}
+    assert prompts.normalize_plan(plan(screens=[{**case, "id": "scr-1"}]))["screens"] == [case]
 
 
 def test_n05_cli_shows_screens_and_what_is_missing(designed, capsys):
@@ -342,7 +401,8 @@ def test_n06_init_asks_for_the_design_and_does_not_build_it(proto, repo):
     p = run_init(repo, DefaultsAsker({
         "Carpeta del diseño": "prototipo", "Etiqueta o commit del diseño": "v1", "Qué se toma de esa versión": "entrega",
         "Archivo que liga": "entrega/indice.md", "Expresión regular de los ids de pantalla": r"SCR-\d+",
-        "Comando que captura las pantallas de web": "npm run captura", "Motor de agentes": "fake"}), Console(quiet=True))
+        "ID de la pantalla conocida": "SCR-1", "Comando que captura las pantallas de web": "npm run captura",
+        "Motor de agentes": "fake"}), Console(quiet=True))
     assert p.design == spec() and [c.path for c in p.components if c.path.startswith("prototipo")] == []
     assert next(c for c in p.components if c.path == "web").commands.capture == "npm run captura"
     assert not any("prototipo" in c or "captura" in c for c in p.permissions.allowed_commands)

@@ -39,7 +39,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from . import code_graph, design, lessons, lucene_index, paths, po, prompts
+from . import capture_flow, code_graph, design, lessons, lucene_index, paths, po, prompts, screen_contract
 from . import trace as tr
 from . import workspace as ws
 from .adr import AdrStore, ProjectAdrs, clean_title, primary_location
@@ -87,9 +87,15 @@ class TaskState(TypedDict, total=False):
     changed: list[str]
     violations: list[str]
     checks: list[dict]
+    checked_tree: str
+    design_base: dict[str, str]
+    reference_commit: str
+    diagnosis: list[dict]
     review: dict
     security: dict
     visual: dict | None        # comparación con el diseño de referencia; None = no aplica (ADR 0040)
+    capture_evidence: dict | None
+    rerun: str
     diff_hash: str
     feedback: str
     retries: int
@@ -263,15 +269,32 @@ def build(ctx: Ctx, checkpointer) -> Any:
 
     # ---------------------------------------------------------------- nodos
     def prepare(state: TaskState) -> dict:
-        ref = _reference()  # un diseño declarado que no se puede leer detiene la tarea aquí, antes de gastar
-        if ref:
-            _progress(state["task_id"], f"diseño {ref.ref} ({ref.commit[:8]}): {len(ref.screens)} pantallas")
         wd = ws.planning_dir(p)  # el planificador solo lee el proyecto original
         return {**wd.to_state(), "retries": 0, "feedback": "", "cost_usd": 0.0, "status": "running", "spawned": [],
                 "commits": [], "pushed": []}
 
+    def preflight(state: TaskState) -> dict:
+        try:
+            ref = _reference()
+            if not ref:
+                return {}
+            _progress(state["task_id"], f"diseño {ref.ref} ({ref.commit[:8]}): {len(ref.screens)} pantallas")
+            given = state.get("given_plan")
+            if state["mode"] == "verify" or (given and not given.get("screens")
+                    and not design.ids_in(state["requirement"], p) and not design.touched(p, given.get("files", []))):
+                return {"reference_commit": ref.commit}
+            started = time.monotonic()
+            try:
+                base = capture_flow.preflight(p, ref)
+            finally:
+                db.add_active(state["task_id"], time.monotonic() - started)
+            db.event(state["task_id"], "capture_preflight", json.dumps(base, ensure_ascii=False))
+            return {"reference_commit": ref.commit, "design_base": base}
+        except (OrqError, OSError) as exc:
+            _pause(state, "preflight", str(exc))
+
     def isolate(state: TaskState) -> dict:
-        wd = ws.isolate(p, state["task_id"], state["plan"].get("files", []))
+        wd = ws.isolate(p, state["task_id"], state["plan"].get("files", []), base_commits=state.get("design_base"))
         where = ", ".join(f"{r.rel}@{r.branch}" for r in wd.repos) or "in place"
         db.event(state["task_id"], "isolate", f"{wd.path} ({where})")
         _progress(state["task_id"], f"worktree {where}")
@@ -341,10 +364,11 @@ def build(ctx: Ctx, checkpointer) -> Any:
                   else prompts.planner_prompt(req, state["mode"], dossier, tr.ids_in(req, p), abierto))
         out, cost = call(state, "planner", prompt, prompts.PLAN_SCHEMA)
         gaps = _gaps(req, out)
-        if gaps:  # una sola vuelta automática: el planificador completa la traza antes de que nadie vea el plan
-            _progress(state["task_id"], f"el plan deja {len(gaps)} id(s) sin cubrir; el planificador lo completa")
+        corrections = list(dict.fromkeys([*gaps, *_design_errors({**state, "plan": out})]))
+        if corrections:  # una sola vuelta automática para completar el plan
+            _progress(state["task_id"], f"el plan deja {len(corrections)} comprobación(es) pendientes; el planificador lo completa")
             out, cost = call({**state, "cost_usd": cost}, "planner",
-                             prompts.planner_revision_prompt(req, state["mode"], out, prompts.gaps_feedback(gaps),
+                             prompts.planner_revision_prompt(req, state["mode"], out, prompts.gaps_feedback(corrections),
                                                              dossier, abierto),
                              prompts.PLAN_SCHEMA)
             gaps = _gaps(req, out)
@@ -353,6 +377,14 @@ def build(ctx: Ctx, checkpointer) -> Any:
 
     def _gaps(requirement: str, plan_: dict) -> list[str]:
         return tr.plan_gaps(requirement, plan_, p) + design.unlisted(requirement, plan_, p)
+
+    def _design_errors(state: TaskState) -> list[str]:
+        ref = _reference()
+        if not ref:
+            return ["el plan declara pantallas, pero el proyecto no tiene un diseño fijado"] if _is_design(state) else []
+        pl = state["plan"]
+        return list(dict.fromkeys([*design.warnings(pl, p, ref), *design.unlisted(state["requirement"], pl, p),
+                                   *screen_contract.validate(pl, p, ref)]))
 
     def ux(state: TaskState) -> dict:
         """Valida la interfaz del plan. Sin interfaz en el proyecto, no se llama a nadie."""
@@ -395,17 +427,18 @@ def build(ctx: Ctx, checkpointer) -> Any:
 
     def gate_plan(state: TaskState) -> dict:
         crit = state.get("critical", [])
-        if state["mode"] == "full" and not crit:
+        errors = _design_errors(state)
+        if state["mode"] == "full" and not crit and not errors:
             return {"detail": "GATE-PLAN aprobado por el orquestador (full)"}
         rounds = state.get("plan_rounds", 0)
         warns = critical_reasons(state["plan"], p) if not crit else []
         warns += [f"trazabilidad: {g}" for g in state.get("trace_gaps", [])]
-        warns += [f"diseño: {w}" for w in design.warnings(state["plan"], p, _reference())]
+        warns += [f"diseño: {w}" for w in errors]
         ux_note = state.get("ux") or {}
         if ux_note.get("verdict") == "changes_needed":
             warns.append("UX pide cambios: " + (ux_note.get("summary") or ""))
         decision = interrupt({"gate": "PLAN", "hash": state["plan_hash"], "plan": state["plan"], "critical": crit,
-                              "warnings": warns, "ux": ux_note or None,
+                              "warnings": warns, "design_errors": errors, "ux": ux_note or None,
                               "plan_by": state.get("plan_by", "planner"), "round": rounds,
                               "revisions_left": max(p.gates.max_plan_revisions - rounds, 0)})
         kind = decision.get("decision") if isinstance(decision, dict) else None
@@ -421,6 +454,8 @@ def build(ctx: Ctx, checkpointer) -> Any:
         ok, why = _decision_ok(decision, state["plan_hash"])
         if not ok:
             return {"status": "rejected", "plan_action": "reject", "detail": f"GATE-PLAN: {why}"}
+        if errors:
+            raise OrqError("corrige el contrato de diseño mediante `orq gate edit` o `orq gate revise`")
         return {"plan_action": "approve", "detail": f"GATE-PLAN aprobado por {decision['by']}"}
 
     def _groups(state: TaskState) -> dict[str, list[str]]:
@@ -429,7 +464,8 @@ def build(ctx: Ctx, checkpointer) -> Any:
             groups = {role: [] for role in WRITERS}
         only = state.get("retry_roles")
         if only:  # vuelta de corrección: solo las zonas implicadas en el fallo (ADR 0024)
-            groups = {r: fs for r, fs in groups.items() if r in only} or groups
+            groups = ({r: groups.get(r, []) for r in only} if _is_design(state)
+                      else {r: fs for r, fs in groups.items() if r in only} or groups)
         return groups
 
     def _writer_runs(role: str, groups: dict[str, list[str]]) -> bool:
@@ -503,20 +539,66 @@ def build(ctx: Ctx, checkpointer) -> Any:
             db.add_active(state["task_id"], time.monotonic() - started)
 
     def _checks(state: TaskState, wd: Path) -> dict:
+        changed, fingerprint = _tree(state) if _is_design(state) else (state.get("changed", []), "")
+        if _is_design(state):
+            mine = state.get("adr")
+            violations = (check_changes(p.permissions, [f for f in changed if f != mine])
+                          + design.blocked_write(p, changed))
+            if violations:
+                return {"changed": changed, "violations": violations, "visual": None}
         setup = ws.run_setup(p, wd)
         if setup:
             _progress(state["task_id"], "entorno listo: " + ", ".join(f"{s['component']} setup" for s in setup))
         _progress(state["task_id"], "corriendo " + ", ".join(CHECK_KINDS))
         results = ws.run_checks(p, wd, CHECK_KINDS)
-        cited = tr.citation_check(p, state.get("plan", {}), wd, state.get("changed", []))
+        cited = tr.citation_check(p, state.get("plan", {}), wd, changed if _is_design(state) else state.get("changed", []))
         if cited:
             results.append(cited)
         failed = [c for c in results if not c["ok"] and not c.get("advisory")]
+        if _is_design(state):
+            environmental = [c for c in failed if c["kind"] not in ("test", "e2e") and
+                             (c.get("code") in (-1, 126, 127) or re.search(
+                                 r"\b(?:ENOSPC|EADDRINUSE|ECONNREFUSED|is not recognized as an internal)\b",
+                                 c.get("tail", ""), re.I))]
+            if environmental:
+                _pause(state, "checks", "\n".join(f"{c['component']}/{c['kind']}: {c['tail']}" for c in environmental))
         advisory = [c for c in results if not c["ok"] and c.get("advisory")]
         _progress(state["task_id"], (f"comandos: {len(results) - len(failed) - len(advisory)} ok, {len(failed)} fallaron"
                                      + (f", {len(advisory)} consultivo(s) con avisos" if advisory else ""))
                   if results else "sin comandos de verificación")
-        return {"checks": results}
+        if _is_design(state) and _tree(state)[1] != fingerprint:
+            _pause(state, "checks", "los comandos cambiaron el diff; devuelve los archivos a su estado revisable")
+        return {"checks": results, "checked_tree": fingerprint, "diagnosis": [], "visual": None,
+                **({"changed": changed, "violations": []} if _is_design(state) else {})}
+
+    def _tree(state: TaskState) -> tuple[list[str], str]:
+        wd = _wd(state)
+        changed = sorted(set(ws.changed_files(wd, state.get("baseline"), p.workspace.ignore)))
+        heads = {r.rel: ws.git(wd.path / r.rel, "rev-parse", "HEAD").strip() for r in wd.repos}
+        # Git representa todos los cambios a un binario con el mismo texto; guarda la huella de su contenido.
+        files = {}
+        for name in changed:
+            f = wd.path / name
+            if f.is_symlink():
+                files[name] = ("link", str(f.readlink()))
+            elif f.is_file():
+                with f.open("rb") as stream:
+                    files[name] = ("file", f.stat().st_mode, hashlib.file_digest(stream, "sha256").hexdigest())
+            else:
+                files[name] = ("missing",)
+        return changed, digest({"heads": heads, "files": files})
+
+    def _is_design(state: TaskState) -> bool:
+        pl = state.get("plan", {})
+        return bool(pl.get("screens") or (p.design.source and (
+            design.touched(p, pl.get("files", [])) or design.unlisted(state.get("requirement", ""), pl, p))))
+
+    def _pause(state: TaskState, step: str, reason: str) -> None:
+        db.event(state["task_id"], f"{step}_paused", reason)
+        raise OrqError(f"{step}: {reason}. Reanuda con `orq run {state['task_id']}`.")
+
+    def _stale(state: TaskState) -> bool:
+        return _is_design(state) and _tree(state)[1] != state.get("checked_tree")
 
     def _next_retry(state: TaskState, feedback: str, what: str, roles: list[str] | None) -> dict:
         """Cuenta la vuelta. Se deja de reintentar si el fallo es el mismo que el de la vuelta anterior (reintentar es
@@ -536,10 +618,30 @@ def build(ctx: Ctx, checkpointer) -> Any:
                     "detail": f"{what}: se agotó el tiempo de la tarea ({used:.0f} de {budget} min, intento {n})"}
         return {"retries": n, "feedback_hash": fp, "retry_roles": roles, "detail": f"{what} (intento {n})"}
 
+    def diagnose_checks(state: TaskState) -> dict:
+        from . import test_diagnosis
+
+        failed = [c for c in state["checks"] if not c["ok"] and not c.get("advisory") and c["kind"] in ("test", "e2e")]
+        started = time.monotonic()
+        try:
+            results = test_diagnosis.diagnose_test_failures(
+                p, Path(state["workdir"]), [{**c, "tail": c.get("diagnostic_log", c["tail"])} for c in failed])
+        finally:
+            db.add_active(state["task_id"], time.monotonic() - started)
+        db.event(state["task_id"], "test_diagnosis", json.dumps(results, ensure_ascii=False))
+        return {"diagnosis": results}
+
+    def pause_checks(state: TaskState) -> dict:
+        _pause(state, "diagnóstico de pruebas", json.dumps(state["diagnosis"], ensure_ascii=False))
+
     def retry_checks(state: TaskState) -> dict:
         failed = [c for c in state["checks"] if not c["ok"] and not c.get("advisory")]
         fb = "\n".join(f"- `{c['cmd']}` ({c['component']}) falló:\n{c['tail'][-1500:]}" for c in failed)
         roles = roles_for_failure(failed, state.get("changed", []), state.get("plan", {}))
+        if state.get("diagnosis"):
+            fb += "\nDiagnóstico aislado:\n" + json.dumps(state["diagnosis"], ensure_ascii=False)
+            roles = sorted(set(roles or ()) | {"implementer"}
+                           | {"e2e" if c["kind"] == "e2e" else "tester" for c in failed if c["kind"] in ("test", "e2e")})
         upd = _next_retry(state, fb, "comandos fallidos", roles)
         return {**upd, "feedback": fb, "diff_hash": digest({"checks": state["checks"], "n": upd["retries"]})}
 
@@ -609,67 +711,102 @@ def build(ctx: Ctx, checkpointer) -> Any:
         roles = roles_for_findings(serious, state.get("plan", {})) if serious else None
         return _next_retry(state, state.get("feedback", ""), "seguridad no aprobada", roles)
 
-    def visual(state: TaskState) -> dict:
-        """Compara lo construido con el diseño de referencia (ADR 0040). Lo que no se pudo comparar se dice, no se aprueba."""
-        ref, pl = _reference(), state.get("plan", {})
-        pending = design.warnings(pl, p, ref)
-        screens = [s for s in pl.get("screens", []) if ref and ref.images(s)]
-        if not screens and not pending:
-            return {"visual": None}
-        result: dict = {"ref": ref.ref, "ok": True, "summary": "", "findings": [], "by_spec": [], "compared": [],
-                        "pending": pending, "out": ""}
-        comps = [c for c in design.touched(p, state.get("changed", [])) or design.components(p)
-                 if c.commands.capture and (Path(state["workdir"]) / c.path).is_dir()]
-        if screens and not comps:
-            pending += [f"{s}: ningún componente de interfaz tiene comando `capture`" for s in screens]
-        if not screens or not comps:
-            return {"visual": result}
-        out = paths.captures_dir(p.slug, state["task_id"])
-        result["out"] = str(out)
-        _progress(state["task_id"], f"captura {len(screens)} pantalla(s) para compararlas con el diseño")
+    def _shot_hash(built: dict[str, list[str]]) -> str:
+        hashes = {}
+        for shots in built.values():
+            for name in shots:
+                with Path(name).open("rb") as stream:
+                    hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+        return digest(hashes)
+
+    def _fresh_evidence(state: TaskState) -> bool:
+        cap = state.get("capture_evidence") or {}
+        try:
+            return bool(cap.get("built")) and cap["hash"] == _shot_hash(cap["built"])
+        except OSError:
+            return False
+
+    def capture(state: TaskState) -> dict:
+        if not _is_design(state):
+            return {"capture_evidence": None, "rerun": ""}
+        if _stale(state):
+            return {"capture_evidence": None, "rerun": "checks"}
+        ref = _reference()
+        if not ref or (state.get("reference_commit") and ref.commit != state["reference_commit"]):
+            _pause(state, "capture", "el diseño de referencia no coincide con el pin validado")
+        errors = _design_errors(state)
+        if errors:
+            _pause(state, "capture", "el plan no tiene un contrato verificable: " + "; ".join(errors))
         started = time.monotonic()
-        reviewed = ws.file_diffs(_wd(state), state.get("changed", []))
-        for c in comps:
-            ok, why = ws.run_capture(p, Path(state["workdir"]), c, design.capture_env(screens, p.quality.viewports, out))
-            if not ok:
-                result["findings"].append({"severity": "major", "file": c.name, "message": f"no se pudo capturar: {why}"})
-        db.add_active(state["task_id"], time.monotonic() - started)
-        if ws.file_diffs(_wd(state), state.get("changed", [])) != reviewed:  # se commitea lo revisado, no otra cosa
-            result["findings"].append({"severity": "blocker", "file": ", ".join(c.name for c in comps),
-                                       "message": "el comando `capture` cambió archivos ya revisados"})
-        built = {s: [f.as_posix() for f in design.captures(out, s)] for s in screens}
-        result["findings"] += [{"severity": "major", "file": s, "message": "el comando `capture` no dejó imagen de esta pantalla"}
-                               for s in screens if not built[s]]
+        try:
+            out = paths.captures_dir(p.slug, state["task_id"])
+            _progress(state["task_id"], f"captura de diseño en {out}")
+            built = capture_flow.capture_task(p, Path(state["workdir"]), state["plan"], state.get("changed", []), out)
+            if _stale(state):
+                raise OrqError("el comando cambió archivos del diff revisado")
+            return {"capture_evidence": {"built": built, "out": str(out), "hash": _shot_hash(built)}, "rerun": ""}
+        except (OrqError, OSError) as exc:
+            _pause(state, "capture", str(exc))
+        finally:
+            db.add_active(state["task_id"], time.monotonic() - started)
+
+    def visual(state: TaskState) -> dict:
+        if not _is_design(state):
+            return {"visual": None, "rerun": ""}
+        if _stale(state):
+            return {"visual": None, "rerun": "checks"}
+        if not _fresh_evidence(state):
+            return {"visual": None, "rerun": "capture"}
+        ref, pl = _reference(), state["plan"]
+        if not ref or (state.get("reference_commit") and ref.commit != state["reference_commit"]):
+            _pause(state, "visual", "el diseño de referencia no coincide con el pin validado")
+        cap = state["capture_evidence"]
+        built = cap["built"]
+        result: dict = {"ref": ref.ref, "commit": ref.commit, "findings": [], "by_spec": [], "compared": [],
+                        "pending": [], "out": cap["out"], "confirmed": []}
         cost, approved, summaries = state.get("cost_usd", 0.0), True, []
-        for group in design.batches([s for s in screens if built[s]]):
+        for group in design.batches(list(built)):
             sub = {**state, "cost_usd": cost, "visual": result}
             res, cost = call(sub, "visual", prompts.visual_prompt(state["requirement"], pl, ref, {s: built[s] for s in group}),
                              prompts.VISUAL_SCHEMA)
             approved = approved and bool(res.get("approved"))
-            result["findings"] += res.get("findings", [])
+            findings = res.get("findings", [])
+            result["findings"] += findings
+            result["pending"] += res.get("pending", [])
+            reviewed = set(res.get("reviewed", []))
+            for s in group:
+                result["pending"] += [f"{Path(shot).name}: comparación no acreditada"
+                                      for shot in built[s] if Path(shot).name not in reviewed]
+            result["confirmed"] += [
+                f for f in findings if f.get("severity") in ("blocker", "major")
+                and f.get("confirmed") is True and str(f.get("file", "")).upper() in group
+                and any(Path(shot).name in reviewed for shot in built[str(f["file"]).upper()])
+            ]
             result["by_spec"] += res.get("by_spec", [])
-            result["compared"] += [{"screen": s, "reference": ref.images(s), "built": built[s]} for s in group]
+            for s in group:
+                opened = [shot for shot in built[s] if Path(shot).name in reviewed]
+                if opened:
+                    result["compared"].append({"screen": s, "reference": ref.images(s), "built": opened})
             summaries.append(res.get("summary", ""))
-        serious = [f for f in result["findings"] if f.get("severity") in ("blocker", "major")]
         result["summary"] = " | ".join(s for s in summaries if s)
-        result["ok"] = approved and not serious
-        fb = "" if result["ok"] else (
-            "Diferencias con el diseño de referencia:\n"
-            + ("\n".join(f"- [{f['severity']}] {f['file']}: {f['message']}" for f in serious) or result["summary"])
-            + "".join(f"\n- capturas de {s}: {', '.join(built[s])}" for s in screens if built[s]))
-        return {"visual": result, "feedback": fb, "cost_usd": cost}
+        result["ok"] = approved and not result["findings"] and not result["pending"]
+        fb = "" if not result["confirmed"] else (
+            "Diferencias graves confirmadas con el diseño de referencia:\n"
+            + "\n".join(f"- [{f['severity']}] {f['file']}: {f['message']}" for f in result["confirmed"])
+            + "".join(f"\n- capturas de {s}: {', '.join(shots)}" for s, shots in built.items()))
+        return {"visual": result, "feedback": fb, "cost_usd": cost, "rerun": "",
+                "diff_hash": digest({"review": state["diff_hash"], "evidence": cap["hash"], "verdict": result})}
 
     def retry_visual(state: TaskState) -> dict:
-        found = _visual_open(state)
-        return _next_retry(state, "\n".join(found), "el diseño no coincide", ["implementer"])
+        return _next_retry(state, state["feedback"], "el diseño no coincide", ["implementer"])
 
     def _visual_open(state: TaskState) -> list[str]:
-        """Lo que queda por resolver del diseño: diferencias graves y pantallas sin comparar."""
+        """Lo que queda por resolver antes de una fusión automática."""
         v = state.get("visual") or {}
-        serious = [f"{f['file']}: {f['message']}" for f in v.get("findings", []) if f.get("severity") in ("blocker", "major")]
-        if v and not v.get("ok") and not serious:
-            serious = [v.get("summary") or "el revisor visual no aprobó"]
-        return serious + list(v.get("pending", []))
+        outstanding = [f"{f['file']}: {f['message']}" for f in v.get("findings", [])] + list(v.get("pending", []))
+        if v and not v.get("ok") and not outstanding:
+            outstanding = [v.get("summary") or "el revisor visual no aprobó"]
+        return outstanding
 
     def escalate(state: TaskState) -> dict:
         """full: una violación de permisos es crítica. Se registra (una sola vez) antes de esperar a la persona."""
@@ -733,7 +870,17 @@ def build(ctx: Ctx, checkpointer) -> Any:
         return ([f"trazabilidad: {g}" for g in state.get("trace_gaps", [])]
                 + tr.unverified(state.get("plan", {}), state.get("review", {}).get("traces") or {})
                 + [f"bloqueado ({h['role']}): {b}" for h in state.get("handoff") or [] for b in h.get("blocked", [])]
+                + _e2e_open(state)
                 + [f"diseño: {v}" for v in _visual_open(state)])
+
+    def _e2e_open(state: TaskState) -> list[str]:
+        if not _is_design(state):
+            return []
+        e2e = [c for c in state.get("checks", []) if c.get("kind") == "e2e"]
+        if not e2e:
+            return ["E2E: no se ejecutó el comando del perfil"]
+        return [f"E2E ({c['component']}): faltan pruebas ejecutadas o hay pruebas saltadas"
+                for c in e2e if not c["ok"] or c.get("skipped") or not c.get("executed")]
 
     def _close_needs_person(state: TaskState) -> bool:
         """full fusiona solo si el plan es de riesgo bajo y la tarea está hecha de verdad (ADR 0034). El resto espera la
@@ -759,6 +906,10 @@ def build(ctx: Ctx, checkpointer) -> Any:
         return ws.pending_adrs(_wd(state), state.get("changed", []), p.adr.dir)
 
     def gate_close(state: TaskState) -> dict:
+        if _stale(state):
+            return {"status": "running", "rerun": "checks", "detail": "cambió el diff; se repiten checks y revisiones"}
+        if _is_design(state) and not _fresh_evidence(state):
+            return {"status": "running", "rerun": "capture", "detail": "cambió la evidencia de captura"}
         if state["mode"] == "full" and not _close_needs_person(state):
             return {"detail": "GATE-CIERRE aprobado por el orquestador (full: comandos, revisión y seguridad en verde)",
                     "accept_adr": []}
@@ -769,6 +920,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
                                           "advisory": bool(c.get("advisory"))} for c in state.get("checks", [])],
                               "warnings": _advisory_warnings(state) + [f"trazabilidad: {g}" for g in state.get("trace_gaps", [])]
                               + [f"bloqueado ({h['role']}): {b}" for h in state.get("handoff", []) for b in h["blocked"]]
+                              + _e2e_open(state)
                               + [f"diseño: {v[:400]}" for v in _visual_open(state)],
                               "reason": _close_reason(state),
                               "review": state["review"], "security": state.get("security"),
@@ -787,6 +939,13 @@ def build(ctx: Ctx, checkpointer) -> Any:
 
     def finalize(state: TaskState) -> dict:
         tid, mode, pl = state["task_id"], state["mode"], state.get("plan", {})
+        row = db.task(tid)
+        if row["status"] == "aborted":
+            return {"status": "aborted", "detail": row["detail"], "rerun": ""}
+        if mode != "verify" and _stale(state):
+            return {"status": "running", "rerun": "checks", "detail": "cambió el diff antes de cerrar"}
+        if mode != "verify" and _is_design(state) and not _fresh_evidence(state):
+            return {"status": "running", "rerun": "capture", "detail": "cambió la evidencia de captura"}
         upd: dict = {"status": "done"}
         adr = pl.get("adr", {})
         if mode == "verify" and adr.get("needed") and adr.get("title"):
@@ -921,7 +1080,14 @@ def build(ctx: Ctx, checkpointer) -> Any:
         return "checks"
 
     def after_checks(state: TaskState) -> str:
-        return "review" if all(c["ok"] or c.get("advisory") for c in state.get("checks", [])) else "retry_checks"
+        if state.get("violations"):
+            return "escalate" if state["mode"] == "full" else "human"
+        failed = [c for c in state.get("checks", []) if not c["ok"] and not c.get("advisory")]
+        if not failed:
+            return "review"
+        if _is_design(state) and any(c["kind"] in ("test", "e2e") for c in failed):
+            return "diagnose_checks"
+        return "retry_checks"
 
     def after_retry(state: TaskState) -> str:
         if state["retries"] <= p.gates.max_retries:
@@ -932,11 +1098,13 @@ def build(ctx: Ctx, checkpointer) -> Any:
         return "security" if state["review"]["ok"] else "retry_review"
 
     def after_security(state: TaskState) -> str:
-        return "visual" if state["security"]["ok"] else "retry_security"
+        return "capture" if state["security"]["ok"] else "retry_security"
 
     def after_visual(state: TaskState) -> str:
+        if state.get("rerun"):
+            return state["rerun"]
         v = state.get("visual")
-        return "gate_close" if not v or v["ok"] else "retry_visual"
+        return "retry_visual" if v and v.get("confirmed") else "gate_close"
 
     def after_retry_visual(state: TaskState) -> str:
         # Agotados los reintentos, la diferencia no tira la tarea: la decide una persona en el cierre (ADR 0040)
@@ -946,21 +1114,25 @@ def build(ctx: Ctx, checkpointer) -> Any:
         return END if state.get("status") == "aborted" else "implement"
 
     def after_close(state: TaskState) -> str:
+        if state.get("rerun"):
+            return state["rerun"]
         return END if state.get("status") == "rejected" else "finalize"
 
     g = StateGraph(TaskState)
     for name, fn in (("prepare", prepare), ("explore", explore), ("plan", plan), ("ux", ux), ("triage", triage),
-                     ("gate_plan", gate_plan),
+                     ("preflight", preflight), ("gate_plan", gate_plan),
                      ("isolate", isolate), ("write_adr", write_adr), ("implement", _write("implementer")), ("tester", _write("tester")),
                      ("e2e", _write("e2e")), ("devops", _write("devops")),
-                     ("checks", checks), ("retry_checks", retry_checks), ("review", review),
+                     ("checks", checks), ("diagnose_checks", diagnose_checks), ("pause_checks", pause_checks),
+                     ("retry_checks", retry_checks), ("review", review),
                      ("retry_review", retry_review), ("security", security), ("retry_security", retry_security),
-                     ("visual", visual), ("retry_visual", retry_visual),
+                     ("capture", capture), ("visual", visual), ("retry_visual", retry_visual),
                      ("escalate", escalate), ("human", human), ("defer", defer),
                      ("gate_close", gate_close), ("finalize", finalize)):
         g.add_node(name, fn)
     g.add_edge(START, "prepare")
-    g.add_edge("prepare", "explore")
+    g.add_edge("prepare", "preflight")
+    g.add_edge("preflight", "explore")
     g.add_edge("explore", "plan")
     g.add_edge("plan", "ux")
     g.add_edge("ux", "triage")
@@ -972,19 +1144,25 @@ def build(ctx: Ctx, checkpointer) -> Any:
     g.add_edge("tester", "e2e")
     g.add_edge("e2e", "devops")
     g.add_conditional_edges("devops", after_writers, ["escalate", "human", "checks"])
-    g.add_conditional_edges("checks", after_checks, ["review", "retry_checks"])
+    g.add_conditional_edges("checks", after_checks, ["review", "diagnose_checks", "retry_checks", "escalate", "human"])
+    g.add_conditional_edges("diagnose_checks",
+                            lambda s: "retry_checks" if s["diagnosis"] and
+                            all(d.get("status") == "reproduced" for d in s["diagnosis"]) else "pause_checks",
+                            ["retry_checks", "pause_checks"])
+    g.add_edge("pause_checks", "checks")
     g.add_conditional_edges("retry_checks", after_retry, ["implement", "human", "defer"])
     g.add_conditional_edges("review", after_review, ["security", "retry_review"])
     g.add_conditional_edges("retry_review", after_retry, ["implement", "human", "defer"])
-    g.add_conditional_edges("security", after_security, ["visual", "retry_security"])
+    g.add_conditional_edges("security", after_security, ["capture", "retry_security"])
     g.add_conditional_edges("retry_security", after_retry, ["implement", "human", "defer"])
-    g.add_conditional_edges("visual", after_visual, ["gate_close", "retry_visual"])
+    g.add_conditional_edges("capture", lambda s: s.get("rerun") or "visual", ["checks", "visual"])
+    g.add_conditional_edges("visual", after_visual, ["gate_close", "retry_visual", "checks", "capture"])
     g.add_conditional_edges("retry_visual", after_retry_visual, ["implement", "gate_close"])
     g.add_edge("escalate", "human")
     g.add_conditional_edges("human", after_human, ["implement", END])
     g.add_edge("defer", END)
-    g.add_conditional_edges("gate_close", after_close, ["finalize", END])
-    g.add_edge("finalize", END)
+    g.add_conditional_edges("gate_close", after_close, ["finalize", "checks", "capture", END])
+    g.add_conditional_edges("finalize", lambda s: s.get("rerun") or END, ["checks", "capture", END])
     return g.compile(checkpointer=checkpointer)
 
 
@@ -1003,6 +1181,9 @@ def _sync(ctx: Ctx, graph, task_id: str) -> dict:
     snap = graph.get_state({"configurable": {"thread_id": task_id}})
     pending = [i.value for t in snap.tasks for i in t.interrupts]
     values = snap.values or {}
+    row = ctx.db.task(task_id)
+    if row["status"] == "aborted":
+        return {"status": "aborted", "gate": None, "values": {**values, "detail": row["detail"]}}
     if pending:
         gate = pending[0]
         ctx.db.set_status(task_id, "waiting_gate", f"GATE-{gate['gate']} pendiente (hash {gate['hash'][:8]})", gate)
@@ -1039,10 +1220,12 @@ def _release_worktree(ctx: Ctx, task_id: str, values: dict) -> str:
     try:
         if Path(values["workdir"]).resolve() != expected.resolve():
             return ""
-        if ws.retire(ctx.profile, task_id, wd):
+        if ws.retire(ctx.profile, task_id, wd, discard=values.get("status") == "done"):
             if ctx.progress:
                 ctx.progress(task_id, "worktree retirado")
             return "worktree retirado"
+        if expected.exists():
+            return f"el worktree sigue en {expected}: tiene cambios sin commit"
     except OrqError as e:
         ctx.db.event(task_id, "retire", str(e))
         return f"el worktree sigue en {expected}: {e}"
@@ -1055,7 +1238,8 @@ def _invoke(ctx: Ctx, task_id: str, payload: Any) -> dict:
         try:
             graph.invoke(payload, {"configurable": {"thread_id": task_id}})
         except Exception as e:
-            ctx.db.set_status(task_id, "failed", _failure_detail(e))
+            if ctx.db.task(task_id)["status"] != "aborted":
+                ctx.db.set_status(task_id, "failed", _failure_detail(e))
             raise
         return _sync(ctx, graph, task_id)
 
@@ -1130,7 +1314,7 @@ def _resume_deferred(ctx: Ctx, task_id: str) -> dict:
             "status": "running",
             "retries": 0,
             "feedback_hash": "",       # una reapertura es una decisión humana: la huella del fallo se reinicia
-            "retry_roles": None,       # y se vuelven a abrir todas las zonas (ADR 0021 y 0024)
+            "retry_roles": values.get("retry_roles") if values.get("plan", {}).get("screens") else None,
             "active_from": active_seconds(ctx.db, task_id),  # el tope por tarea cuenta desde la reapertura (ADR 0028)
             "feedback": "\n\n".join(p for p in (prev, reopen_note(values.get("detail") or "")) if p),
         }, as_node="isolate")
@@ -1158,7 +1342,11 @@ def _retry_failed(ctx: Ctx, task_id: str, detail: str) -> dict:
         nxt = [str(n) for n in (snap.next or ())]
         if not nxt:
             raise OrqError(f"la tarea {task_id} falló ({detail}) y no quedó a mitad de un paso: hay que crear otra")
-        po.admit(ctx, task_id, "decision", f"Reintento tras fallo en {', '.join(nxt)}", detail)
+        if nxt == ["pause_checks"]:
+            graph.update_state({"configurable": {"thread_id": task_id}},
+                               {"detail": "se repiten los checks después del diagnóstico"}, as_node="pause_checks")
+        elif not set(nxt) & {"preflight", "capture", "checks", "diagnose_checks"}:
+            po.admit(ctx, task_id, "decision", f"Reintento tras fallo en {', '.join(nxt)}", detail)
         ctx.db.set_status(task_id, "running", f"reintento desde {', '.join(nxt)}")
         try:
             graph.invoke(None, {"configurable": {"thread_id": task_id}})
@@ -1189,6 +1377,9 @@ def resume(ctx: Ctx, task_id: str, decision: dict) -> dict:
         raise OrqError("`revise` necesita observaciones (--feedback)")
     if kind == "edit":
         decision = {**decision, "plan": prompts.normalize_plan(decision.get("plan"))}
+    if kind == "approve" and gate.get("design_errors"):
+        raise OrqError("corrige el contrato de diseño mediante `orq gate edit` o `orq gate revise`: "
+                       + "; ".join(gate["design_errors"]))
     if kind == "approve" and gate.get("gate") == "CIERRE":
         wanted = decision.get("accept_adr") or []
         if isinstance(wanted, str):

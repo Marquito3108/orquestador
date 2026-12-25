@@ -20,7 +20,7 @@ from . import tui
 from .graph import Ctx, autopilot, continue_full, mermaid, resume, start
 from . import workspace as ws
 from .init import DefaultsAsker, RichAsker, run_init
-from . import code_graph, design, lucene_index
+from . import capture_flow, code_graph, design, lucene_index
 from .intake import take
 from .jira import JiraClient
 from .prompts import normalize_plan
@@ -72,9 +72,10 @@ def parser() -> argparse.ArgumentParser:
     tr_ = tsub.add_parser("report", help="evidencia de cierre [V]/[S]: comandos, ids trazados y qué quedó hecho")
     tr_.add_argument("task_id")
     tr_.add_argument("--json", action="store_true", help="la evidencia en JSON en vez de Markdown")
-    tc = tsub.add_parser("cancel", help="marca la tarea como aborted, retira su worktree y ya no la reanuda")
+    tc = tsub.add_parser("cancel", help="marca la tarea como aborted; conserva un worktree con cambios")
     tc.add_argument("task_id")
     tc.add_argument("--reason", required=True)
+    tc.add_argument("--discard-worktree", action="store_true", help="retira el worktree aun con cambios sin commit")
 
     sg = sub.add_parser("signals", help="señales de derivadas: creada, en curso y estado final (done, failed, deferred…)")
     sg.add_argument("--project")
@@ -162,6 +163,7 @@ def parser() -> argparse.ArgumentParser:
 
     de = sub.add_parser("design", help="diseño de referencia del proyecto: versión, pantallas y cuáles no tienen imagen")
     de.add_argument("--project")
+    de.add_argument("--check", action="store_true", help="prueba captura en un checkout limpio de la base configurada")
 
     sub.add_parser("graph", help="grafo LangGraph en Mermaid")
 
@@ -507,8 +509,10 @@ def _task(args, db: Db) -> int:
         else:
             row = db.task(args.task_id)
             profile = prof.load_slug(row["project"])
-            if ws.retire(profile, args.task_id):
+            if ws.retire(profile, args.task_id, discard=args.discard_worktree):
                 console.print("Worktree retirado.")
+            elif ws.task_worktree(profile.slug, args.task_id).exists():
+                console.print("Worktree conservado: tiene cambios sin commit.")
     return 0
 
 
@@ -596,6 +600,8 @@ def _design(args) -> int:
     p = prof.load_slug(args.project)
     ref = design.load(p)
     if ref is None:
+        if args.check:
+            raise OrqError(f"{p.slug} no declara diseño de referencia")
         console.print(f"{p.slug} no declara diseño de referencia (bloque [design] del perfil)")
         return 0
     bare = [s for s in ref.screens.values() if not s.images]
@@ -608,9 +614,15 @@ def _design(args) -> int:
     comps = design.components(p)
     for c in comps:
         if not c.commands.capture:
-            console.print(f"  ! {c.name} no tiene comando `capture`: no se comparará lo construido", markup=False)
+            console.print(f"  ! {c.name} no tiene comando `capture`: el preflight no puede pasar", markup=False)
     if not comps:
         console.print("  ! ningún componente del perfil tiene interfaz: usa design.components", markup=False)
+    if not ref.images(p.design.preflight_screen):
+        console.print("  ! configura design.preflight_screen con una pantalla conocida (con imagen en el pin)", markup=False)
+    if args.check:
+        out = paths.captures_dir(p.slug, "preflight")
+        checked = capture_flow.preflight(p, ref, out=out)
+        console.print(f"Captura de prueba verificada en {out} (base {checked})", markup=False)
     return 0
 
 

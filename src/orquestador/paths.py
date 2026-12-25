@@ -83,9 +83,16 @@ def captures_dir(slug: str, task_id: str) -> Path:
     """Carpeta nueva para las capturas de una vuelta: las de vueltas anteriores se conservan."""
     base = home() / "captures" / slug / task_id
     base.mkdir(parents=True, exist_ok=True)
-    p = base / f"v{sum(1 for x in base.iterdir() if x.is_dir()) + 1}"
-    p.mkdir()
-    return p
+    version = max((int(x.name[1:]) for x in base.iterdir()
+                   if x.name.startswith("v") and x.name[1:].isascii() and x.name[1:].isdigit()), default=0) + 1
+    while True:
+        p = base / f"v{version}"
+        try:
+            p.mkdir()
+        except FileExistsError:
+            version += 1
+        else:
+            return p
 
 
 def logs_dir() -> Path:

@@ -8,6 +8,7 @@ from .adr import ProjectAdrs
 from .owners import needs_ux
 from .permissions import agent_commands, commands_for, scope_command
 from .profile import ARCHITECTURES, ProjectProfile
+from .screen_contract import ids as planned_ids, screen_id
 
 MAX_CONVENTIONS_CHARS = 20_000
 TRACE_HOW = ["code", "test", "e2e", "out_of_scope"]
@@ -24,7 +25,21 @@ PLAN_SCHEMA = {
         "questions": {"type": "array", "items": {"type": "string"}},
         "assumptions": {"type": "array", "items": {"type": "string"}},
         "remove": {"type": "array", "items": {"type": "string"}},
-        "screens": {"type": "array", "items": {"type": "string"}},  # ids de pantalla que toca (ADR 0040)
+        "screens": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id", "route", "state", "widths", "axe"],
+                "properties": {
+                    "id": {"type": "string"},
+                    "route": {"type": "string"},
+                    "state": {"type": "string"},
+                    "widths": {"type": "array", "items": {"type": "integer"}},
+                    "axe": {"type": "boolean"}
+                }
+            }
+        },
         "followups": {"type": "array", "items": {
             "type": "object", "additionalProperties": False,
             "required": ["title", "requirement", "needs_decision", "files"],
@@ -89,11 +104,18 @@ REVIEW_SCHEMA = {
 }
 
 VISUAL_SCHEMA = {
-    "type": "object", "additionalProperties": False, "required": ["approved", "summary", "findings", "by_spec"],
+    "type": "object", "additionalProperties": False,
+    "required": ["approved", "summary", "findings", "by_spec", "pending", "reviewed"],
     "properties": {
         "approved": {"type": "boolean"}, "summary": {"type": "string"},
-        "findings": REVIEW_SCHEMA["properties"]["findings"],
+        "findings": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False,
+            "required": ["severity", "file", "message", "confirmed"],
+            "properties": {**REVIEW_SCHEMA["properties"]["findings"]["items"]["properties"],
+                           "confirmed": {"type": "boolean"}}}},
         "by_spec": {"type": "array", "items": {"type": "string"}},  # diferencias que pide la spec: no son errores
+        "pending": {"type": "array", "items": {"type": "string"}},
+        "reviewed": {"type": "array", "items": {"type": "string"}},
     },
 }
 
@@ -129,7 +151,8 @@ ROLE_INTRO = {
                    "te indican (ni pruebas ni infraestructura: tienen su propio agente). No ejecutes git.",
     "tester": "Eres el TESTER. Escribes SOLO las pruebas de tu lista, acordes al código que ya implementó el implementador. "
               "Puedes compilar. No corras la suite de pruebas: el orquestador la ejecuta cuando termines. "
-              "No modifiques el código de producción ni ejecutes git.\n"
+              "No modifiques el código de producción ni ejecutes git. Prueba comportamiento del componente; "
+              "no inspecciones el CSS de todo el documento para probar desbordamiento.\n"
               "Si la tarea traza ids de spec, cada prueba nombra en su título el id que comprueba (p. ej. `<ID>: …`) y "
               "afirma ESA condición, no otra: "
               "no cites un id cuya regla no compruebas. El orquestador verifica que cada id del plan con `test` aparezca "
@@ -143,6 +166,7 @@ ROLE_INTRO = {
               "variables) queda declarado en el contenedor o el CI, no solo en la cabeza de alguien.",
     "reviewer": "Eres el REVISOR. No tienes herramientas: juzga el diff con el plan, las convenciones y el resultado de los "
                 "comandos. Aprueba solo si el cambio cumple el requerimiento sin hallazgos blocker ni major.\n"
+                "No reclames comparaciones visuales faltantes: las comparaciones visuales se ejecutan en un paso posterior separado (`visual`) y no debes juzgarlas en este punto.\n"
                 "Para cada id de `traces` del plan que esté en tu parte del diff, da un veredicto: `verified` si el diff lo "
                 "cumple tal cual dice la spec (y, si pide prueba, la prueba citada afirma esa condición), `partial` si "
                 "falta algo (dilo en `note`), `missing` si no está. No lo des por cumplido porque una prueba lo cite: "
@@ -162,7 +186,9 @@ ROLE_INTRO = {
               "bloques, jerarquía (qué se ve primero), controles presentes, textos, iconos, estados y que nada se corte ni "
               "se desborde. Los datos de ejemplo pueden ser otros. Es `major` lo que cambia cómo se entiende o se usa la "
               "pantalla, o un control o bloque que falta o sobra; un ajuste de espaciado es `minor`. En `file` va el id de "
-              "la pantalla y en `message` qué se ve, qué se esperaba y dónde. No apruebes una imagen que no pudiste abrir.",
+              "la pantalla y en `message` qué se ve, qué se esperaba y dónde. No apruebes una imagen que no pudiste abrir.\n"
+              "Marca `confirmed: true` solo si abriste la captura y la referencia y observaste la diferencia. "
+              "Si no pudiste compararlas, explica por qué en `pending`; no es un defecto visual.",
     "po": "Eres el PRODUCT OWNER. No escribes código y no decides si la tarea sigue. Antes de dejar una nota abierta en "
           "el backlog, consultas la solicitud y la fuente de verdad declarada. Los trozos del índice son la puerta de "
           "entrada: si no traen la regla, busca con Grep o Read en esos documentos los identificadores de spec que trae "
@@ -214,9 +240,9 @@ def quality_rules(role: str, profile: ProjectProfile) -> str:
     if role in ("e2e", "reviewer") and ui:
         sizes = (", ".join(f"{w}px" for w in q.viewports) if q.viewports
                  else "los tamaños de pantalla que el producto soporta")
-        rules += [f"Las pantallas que toca la tarea se recorren en {sizes}: nada se desborda ni queda oculto.",
-                  "Se corre la revisión de accesibilidad automática de la plataforma (p. ej. axe en web) en cada pantalla "
-                  "que toca la tarea."]
+        rules += [f"Las pantallas que toca la tarea se recorren en {sizes}: nada se desborda ni queda oculto."]
+        if q.require_axe:
+            rules.append("La política del proyecto exige accesibilidad automática (p. ej. axe en web).")
     if role in ("e2e", "reviewer") and q.real_backend_e2e and backend:
         rules += ["Las e2e corren contra el backend real del proyecto: no se simula su propia API; solo servicios "
                   "externos de terceros. Los datos se siembran por la API o los fixtures del proyecto, con todos los "
@@ -382,10 +408,14 @@ def design_block(role: str, profile: ProjectProfile, ref: design.Reference | Non
         if len(ref.screens) > MAX_DESIGN_SCREENS:
             rows.append(f"(y {len(ref.screens) - MAX_DESIGN_SCREENS} más: búscalas con Grep en la carpeta)")
         docs = f"Documentos: {', '.join(ref.docs[:40])}\n" if ref.docs else ""
-        ask = ("Lista en `screens` los ids de las pantallas que el cambio crea o modifica, y abre sus imágenes con Read antes "
-               "de planear. Si no toca ninguna, `screens` va vacío.\n" if role == "planner" else "")
+        ask = ("En `screens` incluye ID, ruta local, estado preciso, anchos de captura y decisión explícita `axe` "
+               "de cada pantalla nueva o modificada. Abre sus imágenes con Read antes de planear. "
+               "Para detectar desbordamiento, planifica una medición en Playwright a 360 y 1440 px, no un test unitario de CSS. "
+               + ("La política exige `axe: true`.\n" if profile.quality.require_axe
+                  else "Axe solo entra si el alcance lo pide; si queda fuera, escribe `axe: false`.\n")
+               + "Si no toca pantallas, `screens` va vacío.\n" if role == "planner" else "")
         return head + docs + ask + "Pantallas:\n" + "\n".join(rows)
-    screens = (plan or {}).get("screens", [])
+    screens = planned_ids(plan or {})
     rows = [f"- {s}: " + ", ".join((ref.root / i).as_posix() for i in ref.images(s)) for s in screens if ref.images(s)]
     if not rows:
         return ""
@@ -401,7 +431,9 @@ def visual_prompt(requirement: str, plan: dict, ref: design.Reference, built: di
     return (f"{_req(requirement)}\n\n## Plan aprobado\n{json.dumps(plan, ensure_ascii=False, indent=2)}\n\n"
             f"## Precedencia\n{DESIGN_RULES}\nUna diferencia que pide el requerimiento o la spec va en `by_spec`, no en "
             "`findings`.\n\n## Pantallas\n" + "\n\n".join(rows)
-            + "\n\nAbre todas las imágenes con Read, compara cada pantalla y responde con el JSON del esquema.")
+            + "\n\nAbre todas las imágenes con Read. En `reviewed` escribe el nombre de archivo sin carpeta "
+              "(p. ej. SCR-1-360.png) de cada captura que sí comparaste. Si un ancho no tiene comparación, "
+              "déjalo en `pending`, aunque otras capturas coincidan.")
 
 
 def _dossier_brief(dossier: dict | None) -> str:
@@ -433,8 +465,13 @@ def handoff_block(handoff: list[dict] | None, title: str = "Notas de los agentes
 def writer_prompt(role: str, requirement: str, plan: dict, files: list[str], feedback: str = "",
                   handoff: list[dict] | None = None, dossier: dict | None = None) -> str:
     fb = f"\n\n## Corrige lo siguiente de la vuelta anterior\n{feedback}" if feedback else ""
+    ui = ""
+    if role == "e2e" and plan.get("screens"):
+        ui = ("\nPara desbordamiento, usa Playwright: abre la ruta y el estado pactados a 360 y 1440 px, "
+              "y mide si el scrollWidth supera el clientWidth de la pantalla visible. "
+              "Cobertura automática de accesibilidad solo en pantallas con `axe: true`.\n")
     return (f"{_req(requirement)}\n\n## Plan aprobado\n{json.dumps(plan, ensure_ascii=False, indent=2)}"
-            f"{_dossier_brief(dossier)}{handoff_block(handoff)}\n\n"
+            f"{ui}{_dossier_brief(dossier)}{handoff_block(handoff)}\n\n"
             f"## Archivos de tu zona ({role})\n" + "\n".join(f"- {f}" for f in files) + f"{fb}\n\n"
             "Trabaja solo esos archivos y responde con el JSON del esquema.")
 
@@ -530,12 +567,21 @@ def normalize_plan(plan: object) -> dict:
             raise OrqError(f"`traces`: `how` de {t['id']} debe ser {', '.join(TRACE_HOW)}")
     return {"summary": summary.strip(), "steps": strings("steps", required=True), "files": files, "remove": remove,
             "risk": risk, "questions": strings("questions"), "assumptions": strings("assumptions"),
-            "followups": cleaned, "screens": list(dict.fromkeys(s.upper() for s in strings("screens"))),
+            "followups": cleaned, "screens": _normalize_screens(plan.get("screens", [])),
             "adr": {"needed": bool(adr.get("needed")), "title": str(adr.get("title", "")),
                     "context": str(adr.get("context", "")), "decision": str(adr.get("decision", "")),
                     "consequences": str(adr.get("consequences", ""))},
             "traces": [{"id": t["id"].strip().upper(), "how": t.get("how", "code"), "detail": str(t.get("detail", ""))}
                        for t in traces]}
+
+
+def _normalize_screens(screens_raw: object) -> list[dict | str]:
+    from .errors import OrqError
+    if not isinstance(screens_raw, list):
+        raise OrqError("`screens` debe ser una lista de objetos de pantalla")
+    if not all(screen_id(item) for item in screens_raw):
+        raise OrqError("Cada pantalla debe tener un ID de texto no vacío")
+    return [{**item, "id": screen_id(item)} if isinstance(item, dict) else screen_id(item) for item in screens_raw]
 
 
 def implementer_prompt(requirement: str, plan: dict, feedback: str = "") -> str:

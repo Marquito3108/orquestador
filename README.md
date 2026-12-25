@@ -42,9 +42,10 @@ motivo a la vista. Reabrirla, o aprobar un reintento en el GATE-HUMAN, reinicia 
 cuenta desde ese momento. Con `workspace.merge_on_close`, el cierre aprobado fusiona `orq/<tarea>` a la rama base con
 `--no-ff`. En `supervised` esa fusión espera el GATE-CIERRE; en `full` solo es automática si el plan es de riesgo bajo
 y la tarea está hecha de verdad: sin huecos de trazabilidad, con cada id en alcance `verified` y sin nada bloqueado. Si
-no, espera el GATE-CIERRE, y ese gate lo decide una persona (ADR 0031 y 0034). Al quedar `done`, o al cancelar una
-tarea que ya no está en curso, el orquestador retira el worktree y conserva la rama; `failed`, `deferred`,
-`waiting_gate` y un cierre rechazado lo conservan (ADR 0035). Una derivada es una tarea con los mismos estados.
+no, espera el GATE-CIERRE, y ese gate lo decide una persona (ADR 0031 y 0034). Al quedar `done` se retira el worktree
+y se conserva la rama. Al cancelar una tarea que ya no está en curso, se retira solo si está limpio o si se indicó
+`--discard-worktree`. `failed`, `deferred`, `waiting_gate` y un cierre rechazado conservan el checkout.
+Una derivada es una tarea con los mismos estados.
 `orq signals` y `orq task status` dicen cuándo entra en curso y cuándo termina (`done`, `failed`, `deferred`, `waiting_gate`, `aborted`).
 
 Cada tarea tiene un id corto, `<n>-<título>` (`14-crear-contrasena`), y basta el número para cualquier comando:
@@ -119,7 +120,8 @@ orq tui --autostart off              # no abrirlo automáticamente
 orq adr list                         # ADR del diseño del orquestador
 orq adr list --project mi-proyecto   # ADR del proyecto: dónde están, último número y qué falta por subir
 orq adr migrate --project mi-proyecto # una sola vez: copia al repo los ADR que había en ORQ_HOME/adr/<slug>
-orq design --project mi-proyecto     # diseño de referencia: versión, pantallas y cuáles no tienen imagen
+orq design --project mi-proyecto         # referencia: versión, pantallas y cuáles no tienen imagen
+orq design --project mi-proyecto --check # comprueba captura real en la base configurada
 orq graph                            # grafo LangGraph en Mermaid
 orq map --project mi-proyecto        # mapa de código Graphify (bajo ORQ_HOME)
 orq map --project mi-proyecto --query "how does auth reach vacantes"
@@ -198,10 +200,20 @@ Ver `docs/adr/` (ADR propios del orquestador). En resumen:
   index = "entrega/capturas/indice.md"   # una pantalla por línea: su id y sus imágenes
   screen_pattern = 'SCR-\d+'
   components = ["web"]
+  preflight_screen = "SCR-1"           # pantalla conocida que ya funciona en el commit base
+  capture_static_dir = "public"        # carpeta del componente servida en /
   ```
 
-  Para comparar, el componente necesita `capture` en sus comandos. Recibe `ORQ_SCREENS` y `ORQ_WIDTHS` (separados por
-  coma) y `ORQ_OUT`, y deja ahí `<id>-<ancho>.png`.
+  Antes de planificar una tarea de escritura, el orquestador prueba `capture` con una pantalla conocida en una copia
+  limpia de la base. El plan de la tarea declara ID, ruta, estado y anchos por pantalla. Al construir, el orquestador
+  vuelve a capturar en una salida nueva y exige un `<id>-<ancho>.png` válido por cada combinación del plan.
+  Configura el comando según el [contrato del adaptador `capture`](docs/capture-adapter-contract.md). Axe se
+  declara en el plan por pantalla; `[quality].require_axe = true` lo vuelve obligatorio para ese proyecto.
+
+  Un fallo de entorno o de captura conserva la rama y el worktree. Corrige el entorno y usa `orq run <id>` para
+  reanudar; si cambió el diff, se vuelven a correr los checks y las revisiones. Un fallo de prueba se diagnostica
+  por separado. Solo una diferencia visual grave confirmada abre otra vuelta de implementación. Una revisión
+  inconclusa, una diferencia pendiente o una E2E saltada impide la fusión automática.
 
 ## Pruebas
 
