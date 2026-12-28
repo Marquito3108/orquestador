@@ -346,10 +346,12 @@ def test_c08_capture_cannot_change_what_was_reviewed(designed):
 
 
 def test_c09_without_capture_command_it_says_so(designed):
-    ctx = designed(capture=None)
-    with pytest.raises(OrqError, match="preflight: falta capture"):
-        run(ctx)
-    assert roles(ctx) == []
+    ctx = designed(capture=None, merge=True)
+    res = run(ctx)
+    assert res["status"] == "waiting_gate" and res["gate"]["gate"] == "CIERRE"
+    assert any("capture" in w for w in res["gate"]["warnings"])
+    assert "visual" not in roles(ctx)
+    assert roles(ctx).count("implementer") == 1
 
 
 def test_c10_many_screens_go_in_groups():

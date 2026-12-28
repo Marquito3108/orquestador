@@ -1,11 +1,12 @@
 """Deterministic test failure diagnosis module.
 
-Parses test runner outputs (pytest, Vitest, Playwright), extracts failures (file, line, assertion),
+Parses test runner outputs (pytest, Vitest, Angular, Playwright), extracts failures (file, line, assertion),
 and runs them in isolation (without shell interpolation) to determine if they are reproducible.
 """
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -16,18 +17,42 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .profile import ProjectProfile
 
+_ANGULAR_FAIL_RE = re.compile(r"(?m)^\s*FAIL\s+\|[^|\r\n]+\|\s+\S+\.(?:test|spec)\.[cm]?[jt]sx?\s*>")
+_VITEST_FAIL_RE = re.compile(r"(?m)^\s*FAIL\s+\S+\.(?:test|spec)\.[cm]?[jt]sx?\s*>")
 
-def identify_test_runner(cmd: str, tail: str) -> str:
-    """Identifies which test runner is being used based on command and output tail."""
+
+def _package_uses_ng_test(cwd: Path | None) -> bool:
+    if cwd is None:
+        return False
+    pkg = cwd / "package.json"
+    if not pkg.is_file():
+        return False
+    try:
+        scripts = json.loads(pkg.read_text(encoding="utf-8", errors="ignore")).get("scripts") or {}
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(scripts, dict) and "ng test" in str(scripts.get("test", "")).lower()
+
+
+def _cmd_has_token(cmd_lower: str, name: str) -> bool:
+    return bool(re.search(rf"(?:^|[\s/\\\"']){re.escape(name)}(?:\.exe|\.cmd|\.bat)?(?=$|[\s\"'])", cmd_lower))
+
+
+def identify_test_runner(cmd: str, tail: str, cwd: Path | None = None) -> str:
+    """Identifies which test runner is being used based on command, output tail, and optional component directory."""
     cmd_lower = cmd.lower()
     tail_lower = tail.lower()
 
-    if "pytest" in cmd_lower or "pytest" in tail_lower or "=== failures ===" in tail_lower:
+    if _cmd_has_token(cmd_lower, "pytest") or "pytest" in tail_lower or "=== failures ===" in tail_lower:
         return "pytest"
-    elif "vitest" in cmd_lower or "vitest" in tail_lower or "❯" in tail_lower and "serialize" in tail_lower:
-        return "vitest"
-    elif "playwright" in cmd_lower or "playwright" in tail_lower or re.search(r"\[\w+\]\s+›.*\.spec\.", tail):
+    if _cmd_has_token(cmd_lower, "playwright") or "playwright" in tail_lower or re.search(r"\[\w+\]\s+›.*\.spec\.", tail):
         return "playwright"
+    if "ng test" in cmd_lower or _ANGULAR_FAIL_RE.search(tail):
+        return "angular"
+    if cwd is not None and (cwd / "angular.json").is_file() and _package_uses_ng_test(cwd) and "test" in cmd_lower:
+        return "angular"
+    if _cmd_has_token(cmd_lower, "vitest") or "vitest" in tail_lower or _VITEST_FAIL_RE.search(tail) or ("❯" in tail_lower and "serialize" in tail_lower):
+        return "vitest"
 
     return "unknown"
 
@@ -92,16 +117,19 @@ def parse_pytest_failures(tail: str) -> list[dict]:
 
 
 def parse_vitest_failures(tail: str) -> list[dict]:
-    """Parses Vitest output to extract failing tests."""
+    """Parses Vitest and Angular unit-test (Vitest) output to extract failing tests."""
     failures = []
     lines = tail.splitlines()
-    headers = list(re.finditer(r"(?m)^\s*FAIL\s+(.+?\.(?:test|spec)\.[cm]?[jt]sx?)\s*>\s*(.+)$", tail))
+    headers = list(re.finditer(
+        r"(?m)^\s*FAIL\s+(?:\|[^|\r\n]+\|\s+)?(.+?\.(?:test|spec)\.[cm]?[jt]sx?)\s*>\s*(.+)$", tail
+    ))
     for i, header in enumerate(headers):
         file, name = header.groups()
+        file = file.strip().replace("\\", "/")
         block = tail[header.end():headers[i + 1].start() if i + 1 < len(headers) else len(tail)]
-        at = re.search(re.escape(file) + r":(\d+):\d+", block)
-        assertion = re.search(r"(?m)^\s*(AssertionError:.*)$", block)
-        failures.append({"file": file.replace("\\", "/"), "line": int(at[1]) if at else None,
+        at = re.search(re.escape(file) + r":(\d+):\d+", block.replace("\\", "/"))
+        assertion = re.search(r"(?m)^\s*((?:AssertionError|TypeError|RangeError|ReferenceError|Error):.*)$", block)
+        failures.append({"file": file, "line": int(at[1]) if at else None,
                          "test_name": name.strip(), "test_id": name.strip(),
                          "assertion": assertion[1].strip() if assertion else ""})
     if failures:
@@ -110,11 +138,11 @@ def parse_vitest_failures(tail: str) -> list[dict]:
     for i, line in enumerate(lines):
         line = line.strip()
 
-        # Matches: "❯ tests/foo.test.ts > test_name"
+        # Matches: "❯ tests/foo.test.ts > test_name" (or with optional "|project|" prefix)
         if "❯" in line and ((".test." in line or ".spec." in line) or (">" in line)):
             parts = [p.strip() for p in line.split("❯")[1].split(">")]
             if len(parts) >= 1:
-                potential_file = parts[0]
+                potential_file = re.sub(r"^\|[^|]+\|\s*", "", parts[0])
                 if any(ext in potential_file for ext in [".ts", ".js", ".tsx", ".jsx"]):
                     current_file = potential_file.replace("\\", "/")
                     current_test = " > ".join(parts[1:]) if len(parts) > 1 else ""
@@ -251,6 +279,22 @@ def run_isolation_command(workdir: Path, component_path: Path, runner: str, fail
         else:
             args = [executable, "-m", "pytest", failure["file"]]
 
+    elif runner == "angular":
+        node = shutil.which("node")
+        cli = next((base / "node_modules" / "@angular" / "cli" / "bin" / "ng.js" for base in (cwd, workdir)
+                    if (base / "node_modules" / "@angular" / "cli" / "bin" / "ng.js").is_file()), None)
+        if node and cli is not None:
+            prefix = [node, str(cli)]
+        else:
+            ng = shutil.which("ng")
+            if not ng:
+                return False, -2, "angular cli (ng) no está instalado en el checkout"
+            prefix = [ng]
+        args = [*prefix, "test", "--watch=false", "--include", failure["file"]]
+        leaf = failure.get("test_name", "").split(" > ")[-1].strip()
+        if leaf:
+            args += ["--filter", re.escape(leaf)]
+
     elif runner in ("vitest", "playwright"):
         node = shutil.which("node")
         entry = "vitest/vitest.mjs" if runner == "vitest" else "@playwright/test/cli.js"
@@ -269,6 +313,7 @@ def run_isolation_command(workdir: Path, component_path: Path, runner: str, fail
     else:
         return False, -1, "Unknown test runner"
 
+    timeout = 90 if runner == "angular" else 45
     try:
         proc = subprocess.run(
             args,
@@ -277,7 +322,7 @@ def run_isolation_command(workdir: Path, component_path: Path, runner: str, fail
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=45,
+            timeout=timeout,
             shell=False  # Crucial for security: prevents shell injection!
         )
         # Returns (ok, returncode, output)
@@ -287,7 +332,7 @@ def run_isolation_command(workdir: Path, component_path: Path, runner: str, fail
         for chunk in (e.stdout, e.stderr):
             if chunk:
                 partial += chunk.decode("utf-8", "replace") if isinstance(chunk, bytes) else chunk
-        return False, -1, f"{partial[-2000:]}\ntimeout (45s)"
+        return False, -1, f"{partial[-2000:]}\ntimeout ({timeout}s)"
     except OSError as e:
         return False, -2, f"Failed to execute test in isolation: {e}"
 
@@ -333,23 +378,23 @@ def diagnose_test_failures(profile: ProjectProfile, workdir: Path, checks: list[
                 break
 
         # Identify test runner
-        runner = identify_test_runner(cmd, tail)
+        runner = identify_test_runner(cmd, tail, cwd=workdir / component_path)
 
         if runner == "unknown":
             diagnoses.append({
                 "component": comp_name,
                 "kind": kind,
                 "cmd": cmd,
-                "status": "pause",
+                "status": "unknown",
                 "runner": "unknown",
                 "failures": [],
-                "message": f"Unsupported or unidentifiable test runner for check: {cmd!r}"
+                "message": f"Unrecognized test runner for check: {cmd!r}; continuing with normal retry."
             })
             continue
 
         # Parse failures
         parser = {"pytest": parse_pytest_failures, "vitest": parse_vitest_failures,
-                  "playwright": parse_playwright_failures}[runner]
+                  "angular": parse_vitest_failures, "playwright": parse_playwright_failures}[runner]
         failures = parser(tail)
 
         # Filter failures to make sure the file exists under the component

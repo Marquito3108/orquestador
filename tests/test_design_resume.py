@@ -12,7 +12,8 @@ from orquestador.profile import Commands, Component, Design, Workspace
 
 @pytest.fixture
 def flow(ctx_factory, repo, tmp_path, monkeypatch):
-    profile_comp = Component(name="web", path=".", kind="frontend", commands=Commands(e2e="synthetic e2e"))
+    profile_comp = Component(name="web", path=".", kind="frontend",
+                             commands=Commands(e2e="synthetic e2e", capture="synthetic capture"))
     ref = design.Reference(tmp_path, "v1", "abc", {"SCR-1": design.Screen("SCR-1", images=["ref.png"])})
     screens = [{"id": "SCR-1", "route": "/list", "state": "lista", "widths": [360], "axe": False}]
     app_plan = plan(files=["app.py"], screens=screens)
@@ -20,13 +21,15 @@ def flow(ctx_factory, repo, tmp_path, monkeypatch):
         "approved": True, "summary": "coincide", "findings": [], "by_spec": [], "pending": [],
         "reviewed": ["SCR-1-360.png"],
     }}, components=[profile_comp], workspace=Workspace(isolation="worktree", base_branch="main", merge_on_close=True))
-    ctx.profile.design = Design(source="prototipo", ref="v1", paths=["entrega"], screen_pattern=r"SCR-\d+")
+    ctx.profile.design = Design(source="prototipo", ref="v1", paths=["entrega"], screen_pattern=r"SCR-\d+",
+                                preflight_screen="SCR-1")
     monkeypatch.setattr(design, "load", lambda p: ref)
     monkeypatch.setattr(capture_flow, "preflight", lambda p, r: {".": git(repo, "rev-parse", "HEAD").strip()})
     from orquestador import workspace
-    controls = {"capture_fails": True, "check_code": 0, "skipped": False}
+    controls = {"capture_fails": True, "check_code": 0, "skipped": False, "check_calls": 0}
 
     def run_checks(*args):
+        controls["check_calls"] += 1
         return [{"component": "web", "kind": "e2e", "cmd": "synthetic e2e", "ok": not controls["check_code"],
                  "code": controls["check_code"], "tail": "", "skipped": controls["skipped"], "executed": True}]
 
@@ -59,6 +62,7 @@ def test_capture_resumes_same_branch_and_revalidates_only_if_diff_changed(flow, 
     with pytest.raises(OrqError, match="capture: servidor del checkout"):
         _start(flow)
     assert ctx.db.task("D-CAP")["status"] == "failed"
+    assert not any(c.role in ("reviewer", "visual") for c in ctx.runner.calls)
     cwd = next(c.cwd for c in ctx.runner.calls if c.role == "implementer")
     assert git(cwd, "branch", "--show-current").strip() == "orq/D-CAP"
     if changed:
@@ -67,7 +71,8 @@ def test_capture_resumes_same_branch_and_revalidates_only_if_diff_changed(flow, 
     assert start(ctx, "D-CAP")["status"] == "done"
     roles = [c.role for c in ctx.runner.calls]
     assert roles.count("implementer") == 1
-    assert roles.count("reviewer") == 1 + changed
+    assert controls["check_calls"] == 1 + changed
+    assert roles.count("reviewer") == 1
     assert roles.count("visual") == 1
 
 
@@ -111,7 +116,7 @@ def test_unconfirmed_test_failure_resumes_checks_without_new_writers(flow, monke
     assert [c.role for c in ctx.runner.calls].count("implementer") == 1
 
 
-def test_preflight_failure_pauses_before_planning(flow, monkeypatch):
+def test_preflight_failure_pauses_screen_task_before_isolation(flow, monkeypatch):
     ctx, controls = flow
     controls["capture_fails"] = False
     passing = capture_flow.preflight
@@ -122,7 +127,8 @@ def test_preflight_failure_pauses_before_planning(flow, monkeypatch):
     monkeypatch.setattr(capture_flow, "preflight", broken)
     with pytest.raises(OrqError, match="preflight: capture no está"):
         _start(flow)
-    assert not ctx.runner.calls
+    assert "implementer" not in [c.role for c in ctx.runner.calls]
     assert ctx.db.task("D-CAP")["status"] == "failed"
     monkeypatch.setattr(capture_flow, "preflight", passing)
     assert start(ctx, "D-CAP")["status"] == "done"
+    assert [c.role for c in ctx.runner.calls].count("planner") == 1

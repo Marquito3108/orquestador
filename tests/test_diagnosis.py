@@ -156,7 +156,7 @@ def test_diagnose_requires_the_same_assertion(tmp_path, exit_code, isolated):
         assert diag["failures"][0]["line"] == 7
 
 
-def test_diagnose_test_failures_pause_due_to_unknown_runner(tmp_path):
+def test_diagnose_test_failures_unknown_runner_does_not_pause(tmp_path):
     profile = ProjectProfile(
         name="demo", slug="demo", root=str(tmp_path), architecture="monolito",
         components=[Component(name="app", path=".", kind="backend", commands=Commands(test="some-obscure-runner"))]
@@ -174,8 +174,75 @@ def test_diagnose_test_failures_pause_due_to_unknown_runner(tmp_path):
     diagnoses = diagnose_test_failures(profile, tmp_path, checks)
 
     assert len(diagnoses) == 1
-    assert diagnoses[0]["status"] == "pause"
+    assert diagnoses[0]["status"] == "unknown"
     assert diagnoses[0]["runner"] == "unknown"
+
+
+def test_identify_and_parse_angular_vitest_output(tmp_path):
+    tail = """
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  |web-app| src/app/features/panel/panel.page.spec.ts > PanelPage > muestra enlaces esperados
+AssertionError: expected 2 to be greater than or equal to 5
+ ❯ src/app/features/panel/panel.page.spec.ts:57:55
+     57|     expect(el.querySelectorAll('.acciones a').length).toBeGreaterThanOrEqual(5);
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯
+
+ FAIL  |web-app| src/app/features/timer/clock.page.spec.ts > ClockPage > el reloj baja con el paso del tiempo
+Error: Test timed out in 5000ms.
+ ❯ src/app/features/timer/clock.page.spec.ts:90:3
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯
+"""
+    assert identify_test_runner("npm test -- --watch=false", tail) == "angular"
+    failures = parse_vitest_failures(tail)
+    assert len(failures) == 2
+    assert failures[0]["file"] == "src/app/features/panel/panel.page.spec.ts"
+    assert failures[0]["line"] == 57
+    assert failures[0]["test_name"] == "PanelPage > muestra enlaces esperados"
+    assert "AssertionError" in failures[0]["assertion"]
+    assert failures[1]["file"] == "src/app/features/timer/clock.page.spec.ts"
+    assert failures[1]["line"] == 90
+    assert "Test timed out" in failures[1]["assertion"]
+
+
+def test_diagnose_angular_runs_ng_test_include_not_vitest(tmp_path):
+    profile = ProjectProfile(
+        name="demo", slug="demo", root=str(tmp_path), architecture="monolito",
+        components=[Component(name="web", path=".", kind="frontend", commands=Commands(test="npm test -- --watch=false"))]
+    )
+    spec = tmp_path / "src" / "app" / "routes.spec.ts"
+    spec.parent.mkdir(parents=True, exist_ok=True)
+    spec.touch()
+    ng_cli = tmp_path / "node_modules" / "@angular" / "cli" / "bin" / "ng.js"
+    ng_cli.parent.mkdir(parents=True, exist_ok=True)
+    ng_cli.touch()
+
+    tail = (
+        " FAIL  |web-app| src/app/routes.spec.ts > rutas > titulo inicial\n"
+        "AssertionError: expected 'A' to be 'B'\n"
+        " ❯ src/app/routes.spec.ts:311:44\n"
+    )
+    checks = [{"component": "web", "kind": "test", "cmd": "npm test -- --watch=false", "ok": False, "code": 1, "tail": tail}]
+
+    with patch("shutil.which", return_value="node"), patch("subprocess.run") as mock_run:
+        mock_proc = MagicMock()
+        mock_proc.returncode = 1
+        mock_proc.stdout = tail
+        mock_proc.stderr = ""
+        mock_run.return_value = mock_proc
+
+        diagnoses = diagnose_test_failures(profile, tmp_path, checks)
+
+    assert len(diagnoses) == 1
+    assert diagnoses[0]["runner"] == "angular"
+    assert diagnoses[0]["status"] == "reproduced"
+    called_args = mock_run.call_args[0][0]
+    assert str(ng_cli) in called_args
+    assert "test" in called_args and "--watch=false" in called_args
+    assert "--include" in called_args and "src/app/routes.spec.ts" in called_args
+    assert not any("vitest" in str(a) for a in called_args)
 
 
 def test_diagnose_test_failures_pause_due_to_no_failures_identified(tmp_path):

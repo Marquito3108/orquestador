@@ -80,16 +80,19 @@ riesgos de construcción. Tú, en el chat, eres la parte que piensa:
   frase>"`. El motivo queda en el backlog para atenderlo después y la tarea continúa. Si el mismo motivo vuelve a
   detenerla, no la reanudes otra vez: repórtalo y déjala esperando.
   El GATE-CIERRE de full es distinto: espera porque la fusión automática a la rama base no aplica (plan de riesgo no
-  bajo, o la tarea no está hecha de verdad: huecos de trazabilidad, ids sin `verified` o algo bloqueado). No lo
+  bajo, o la tarea no está hecha de verdad: huecos de trazabilidad, ids sin `verified`, algo bloqueado, evidencia o
+  decisiones pendientes o diseño sin confirmar). No lo
   continúes ni lo apruebes por tu cuenta (`gate continue` lo rechaza): muestra al usuario el motivo, el diff, los
   avisos y los veredictos por id, y aprueba o rechaza solo con su ok explícito sobre ese gate, como en supervised.
   Un agente que se pasa de su tope continúa solo una vez sobre lo que ya escribió (`se pasó de …s: sigue`); no
   hagas nada. Si aun así queda en `failed`, no crees otra tarea: `... run <id>` reintenta ese paso
   en la misma rama y el mismo worktree, y el motivo queda en el backlog. Una tarea `done` o cancelada ya no tiene
   worktree: el orquestador lo retira al terminar y deja la rama.
-  Una `deferred` se reabre con `... run <id>` en su worktree, con la huella del fallo y el tope de tiempo en cero. No
+  Una `deferred` se reabre con `... run <id>` en su worktree, retomando desde el paso que falló (repite `checks` antes
+  de llamar escritores si fallaron comandos, va a `capture` si faltaba evidencia o rehace solo las zonas señaladas si fue
+  revisión/seguridad), con la huella del fallo y el tope de tiempo en cero. No
   la reabras por tu cuenta: repórtala con su motivo y reábrela solo si el usuario lo pide o aporta algo nuevo (una
-  decisión, un dato, un archivo). Reabrirla sin nada nuevo repite el mismo fallo.
+  decisión, un dato, un archivo o el entorno ya arriba). Reabrirla sin nada nuevo repite el mismo fallo.
   Al terminar reporta tareas hechas (rama, commit y si se subió), las derivadas, las `deferred` y el backlog abierto.
   Las tareas derivadas siguen corriendo solas. Para no perder el hilo, no esperes a que acabe la cadena: consulta
   `... signals --project <p>` (sale enseguida). Cada línea `DERIVADA <id> creada` o `DERIVADA <id> en curso` es el
@@ -101,13 +104,16 @@ riesgos de construcción. Tú, en el chat, eres la parte que piensa:
   citados en pruebas [V] y el veredicto del revisor [S]. Cuando reportes al usuario qué quedó hecho, usa esa tabla: no
   digas «hecho» de un id cuya fila no diga «sí».
 - En el GATE-CIERRE, `⚠` es un comando consultivo (audit) con avisos: no bloquea, pero dilo al usuario. Una
-  advertencia `bloqueado (<rol>): …` es algo que un agente no pudo hacer: dilo antes de proponer aprobar.
+  advertencia `bloqueado (<rol>): …`, `evidencia: …` o `decisión: …` indica algo pendiente que no abrió vuelta de
+  escritores (entorno/comando no configurado o decisión de producto enviada al backlog): dilo antes de proponer aprobar.
 - Si una tarea se detiene con «el mismo fallo se repitió», no la reanudes igual: lee el fallo y propón al usuario una
   observación concreta (otra vía) o cancelarla.
 
 - Una advertencia `diseño: …` es una pantalla que difiere del diseño de referencia o que no se pudo comparar. Dila antes
   de proponer aprobar, con la carpeta de capturas que muestra el gate; decide el usuario. `... design --project <p>`
-  muestra la versión, las pantallas y cuáles no tienen imagen.
+  muestra la versión, las pantallas y cuáles no tienen imagen. En tareas de pantalla con `capture`, el orden es
+  `checks` (incluido `e2e`) → `capture` → `review` → `security` → `visual` → `GATE-CIERRE`; si falla el entorno o la
+  captura, la tarea pausa en su rama y se reanuda con `... run <id>` tras arreglar el entorno.
 
 ## 6. Lecciones
 - `... lessons list --project <p>` muestra las reglas que dejó el revisor al rechazar cambios. Entran solas al prompt de

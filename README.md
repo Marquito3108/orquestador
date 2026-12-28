@@ -28,21 +28,26 @@ El trabajo se reparte entre agentes. El explorador lee el proyecto, el planifica
 un validador de UX lo juzga. Tras aprobarlo, escriben por separado el implementador (código), el tester (pruebas), el de
 e2e y devops (infraestructura): cada uno solo en los archivos de su zona. El tester y el e2e escriben las pruebas y pueden
 compilar; las suites las corre el orquestador. Levanta el entorno (`setup`) y corre build, test, lint, e2e y audit (audit
-es consultivo). El revisor juzga el diff y, si lo aprueba, el revisor de seguridad busca riesgos de construcción
-(ADR 0038). Antes de dejar una nota abierta en el backlog, el PO consulta la solicitud y la fuente de verdad: busca en el índice Lucene por los ids de spec de la nota (los que declara el proyecto), no por el
+es consultivo), luego genera las capturas (`capture`) si la tarea toca pantallas y después el revisor juzga el diff con esa
+evidencia a la vista; si lo aprueba, el revisor de seguridad busca riesgos de construcción (ADR 0038) y el rol visual
+compara las capturas (ADR 0040 y 0041). Cada hallazgo grave del revisor se clasifica en `code`, `test`, `evidence` o
+`decision`: solo `code` y `test` abren vuelta de escritores; `evidence` queda como pendiente (o pausa reanudable si falló el
+entorno) y `decision` va al backlog y al cierre sin quemar vueltas. Antes de dejar una nota abierta en el backlog, el PO consulta la solicitud y la fuente de verdad: busca en el índice Lucene por los ids de spec de la nota (los que declara el proyecto), no por el
 requerimiento entero, y si el trozo no alcanza lee el documento declarado. Si la fuente ya la responde o no la respalda,
 la cierra. No decide si la tarea sigue, y nunca cierra un hueco de trazabilidad, algo fuera de alcance ni algo bloqueado
 (ADR 0028). En `verify` el flujo termina en el plan; en `supervised` una persona aprueba cada gate; en `full` el
 orquestador sigue y solo se detiene en lo crítico. Si un agente se pasa de su tope, continúa una vez sobre lo que ya
 escribió; si vuelve a pasarse, la tarea queda en `failed` y el mismo `orq run` reanuda ese escritor sobre la rama que ya
-tenía, sin repetir a los que ya terminaron. Cada reintento rehace solo las zonas implicadas en el fallo, y
-`gates.max_task_minutes` pone un tope de tiempo activo a la tarea (ADR 0024). Si se agotan los reintentos, queda en
-`deferred` con el trabajo sin commitear; el mismo `orq run` la reabre en ese worktree y vuelve a implementar con el
-motivo a la vista. Reabrirla, o aprobar un reintento en el GATE-HUMAN, reinicia la huella del fallo y el tope de tiempo
+tenía, sin repetir a los que ya terminaron. Cada reintento rehace solo las zonas implicadas en el fallo, la revisión
+siguiente recibe solo lo que cambió desde la anterior más los hallazgos abiertos (conservando ids ya `verified` cuyos
+archivos no cambiaron), y `gates.max_task_minutes` pone un tope de tiempo activo a la tarea (ADR 0024 y 0041). Si se agotan
+los reintentos, queda en `deferred` con el trabajo sin commitear; el mismo `orq run` la reabre en ese worktree desde el paso
+que falló (repite `checks` si fallaron comandos, va a `capture` si faltaba evidencia, o rehace solo las zonas señaladas si fue
+revisión/seguridad). Reabrirla, o aprobar un reintento en el GATE-HUMAN, reinicia la huella del fallo y el tope de tiempo
 cuenta desde ese momento. Con `workspace.merge_on_close`, el cierre aprobado fusiona `orq/<tarea>` a la rama base con
 `--no-ff`. En `supervised` esa fusión espera el GATE-CIERRE; en `full` solo es automática si el plan es de riesgo bajo
-y la tarea está hecha de verdad: sin huecos de trazabilidad, con cada id en alcance `verified` y sin nada bloqueado. Si
-no, espera el GATE-CIERRE, y ese gate lo decide una persona (ADR 0031 y 0034). Al quedar `done` se retira el worktree
+y la tarea está hecha de verdad: sin huecos de trazabilidad, con cada id en alcance `verified`, sin nada bloqueado y sin
+evidencia ni decisiones pendientes. Si no, espera el GATE-CIERRE, y ese gate lo decide una persona (ADR 0031, 0034 y 0041). Al quedar `done` se retira el worktree
 y se conserva la rama. Al cancelar una tarea que ya no está en curso, se retira solo si está limpio o si se indicó
 `--discard-worktree`. `failed`, `deferred`, `waiting_gate` y un cierre rechazado conservan el checkout.
 Una derivada es una tarea con los mismos estados.
@@ -204,16 +209,19 @@ Ver `docs/adr/` (ADR propios del orquestador). En resumen:
   capture_static_dir = "public"        # carpeta del componente servida en /
   ```
 
-  Antes de planificar una tarea de escritura, el orquestador prueba `capture` con una pantalla conocida en una copia
-  limpia de la base. El plan de la tarea declara ID, ruta, estado y anchos por pantalla. Al construir, el orquestador
-  vuelve a capturar en una salida nueva y exige un `<id>-<ancho>.png` válido por cada combinación del plan.
+  Tras aprobar el plan de una tarea que toca pantallas y tiene `capture` configurado, el orquestador prueba `capture` con
+  la pantalla de preflight en una copia limpia de la base (las tareas sin pantallas no se detienen aquí). El plan de la
+  tarea declara ID, ruta, estado y anchos por pantalla. Al construir, tras pasar `checks` (incluido `e2e`), el orquestador
+  captura en una salida nueva antes de llamar al revisor y exige un `<id>-<ancho>.png` válido por cada combinación del plan
+  (si `capture` no está configurado, la tarea llega a `GATE-CIERRE` con el aviso de pendiente y nunca se fusiona sola).
   Configura el comando según el [contrato del adaptador `capture`](docs/capture-adapter-contract.md). Axe se
   declara en el plan por pantalla; `[quality].require_axe = true` lo vuelve obligatorio para ese proyecto.
 
   Un fallo de entorno o de captura conserva la rama y el worktree. Corrige el entorno y usa `orq run <id>` para
-  reanudar; si cambió el diff, se vuelven a correr los checks y las revisiones. Un fallo de prueba se diagnostica
-  por separado. Solo una diferencia visual grave confirmada abre otra vuelta de implementación. Una revisión
-  inconclusa, una diferencia pendiente o una E2E saltada impide la fusión automática.
+  reanudar; si cambió el diff, se vuelven a correr los checks y las capturas. Un fallo de prueba se diagnostica
+  por separado (pytest, Vitest, Angular `ng test` y Playwright; un runner no reconocido sigue la vuelta normal sin pausar).
+  Solo una diferencia visual grave confirmada abre otra vuelta de implementación. Una revisión inconclusa, una evidencia o
+  decisión pendiente, una diferencia visual pendiente o una E2E saltada impide la fusión automática (ADR 0040 y 0041).
 
 ## Pruebas
 

@@ -13,6 +13,7 @@ from .screen_contract import ids as planned_ids, screen_id
 MAX_CONVENTIONS_CHARS = 20_000
 TRACE_HOW = ["code", "test", "e2e", "out_of_scope"]
 TRACE_VERDICTS = ["verified", "partial", "missing"]
+FINDING_CAUSES = ["code", "test", "evidence", "decision"]
 
 PLAN_SCHEMA = {
     "type": "object", "additionalProperties": False,
@@ -97,9 +98,10 @@ REVIEW_SCHEMA = {
             "properties": {"id": {"type": "string"}, "verdict": {"type": "string", "enum": TRACE_VERDICTS},
                            "note": {"type": "string"}}}},
         "findings": {"type": "array", "items": {
-            "type": "object", "additionalProperties": False, "required": ["severity", "file", "message"],
+            "type": "object", "additionalProperties": False, "required": ["severity", "file", "message", "cause"],
             "properties": {"severity": {"type": "string", "enum": ["blocker", "major", "minor", "nit"]},
-                           "file": {"type": "string"}, "message": {"type": "string"}}}},
+                           "file": {"type": "string"}, "message": {"type": "string"},
+                           "cause": {"type": "string", "enum": FINDING_CAUSES}}}},
     },
 }
 
@@ -111,7 +113,8 @@ VISUAL_SCHEMA = {
         "findings": {"type": "array", "items": {
             "type": "object", "additionalProperties": False,
             "required": ["severity", "file", "message", "confirmed"],
-            "properties": {**REVIEW_SCHEMA["properties"]["findings"]["items"]["properties"],
+            "properties": {"severity": {"type": "string", "enum": ["blocker", "major", "minor", "nit"]},
+                           "file": {"type": "string"}, "message": {"type": "string"},
                            "confirmed": {"type": "boolean"}}}},
         "by_spec": {"type": "array", "items": {"type": "string"}},  # diferencias que pide la spec: no son errores
         "pending": {"type": "array", "items": {"type": "string"}},
@@ -164,19 +167,28 @@ ROLE_INTRO = {
     "devops": "Eres DEVOPS. Modificas SOLO los archivos de infraestructura de tu lista (Docker, CI, Terraform, k8s). "
               "No toques código de aplicación ni ejecutes git. Lo que necesita un servicio para correr (BD, puertos, "
               "variables) queda declarado en el contenedor o el CI, no solo en la cabeza de alguien.",
-    "reviewer": "Eres el REVISOR. No tienes herramientas: juzga el diff con el plan, las convenciones y el resultado de los "
-                "comandos. Aprueba solo si el cambio cumple el requerimiento sin hallazgos blocker ni major.\n"
-                "No reclames comparaciones visuales faltantes: las comparaciones visuales se ejecutan en un paso posterior separado (`visual`) y no debes juzgarlas en este punto.\n"
+    "reviewer": "Eres el REVISOR. No tienes herramientas: juzga el diff con el plan, las convenciones, los comandos y las "
+                "capturas que ejecutó el orquestador. Aprueba solo si el cambio cumple el requerimiento sin hallazgos "
+                "blocker ni major de código o prueba.\n"
+                "Cada hallazgo lleva `cause`: `code` (defecto en código de producción), `test` (defecto en pruebas "
+                "unitarias o e2e escritas), `evidence` (falta de ejecución de e2e, capturas, axe o pila local que los "
+                "escritores no pueden resolver editando código) o `decision` (ambigüedad de producto, permisos o spec "
+                "que decide una persona).\n"
+                "No juzgues ni rechaces el código por lo que el orquestador no pudo ejecutar (e2e o captura sin "
+                "configurar, pila no levantada) ni por comparaciones visuales (corren después en `visual`): eso lo marca "
+                "el orquestador como pendiente. Si anotas evidencia faltante, márcala con `cause: \"evidence\"`.\n"
                 "Para cada id de `traces` del plan que esté en tu parte del diff, da un veredicto: `verified` si el diff lo "
                 "cumple tal cual dice la spec (y, si pide prueba, la prueba citada afirma esa condición), `partial` si "
-                "falta algo (dilo en `note`), `missing` si no está. No lo des por cumplido porque una prueba lo cite: "
-                "mira qué afirma. Si el id no aparece en tu parte, no lo incluyas.\n"
+                "falta algo o si el código/prueba está pero falta ejecución en vivo (dilo en `note`), `missing` solo si "
+                "la implementación o prueba falta de verdad en el diff. No lo des por cumplido porque una prueba lo cite: "
+                "mira qué afirma. Si el id no aparece en tu parte (o ya viene listado como verificado sin cambios), no lo "
+                "repitas.\n"
                 "Revisa como adversario: busca el caso que lo rompe (entrada vacía o en el límite, error del servidor, "
                 "usuario sin permiso, doble envío) y contrasta lo que los agentes dicen en sus notas con lo que el diff "
                 "hace de verdad. Una afirmación sin respaldo en el diff no cuenta.\n"
-                "Si no apruebas, deja en `lessons` la regla general que habría evitado el error en CUALQUIER tarea de "
-                "este proyecto (una línea, sin ids ni nombres de esta tarea). Si apruebas o el error es puntual, "
-                "`lessons` va vacío.",
+                "Si rechazas por hallazgos de código o prueba, deja en `lessons` la regla general que habría evitado el "
+                "error en CUALQUIER tarea de este proyecto (una línea, sin ids ni nombres de esta tarea). Si apruebas, el "
+                "error es puntual o solo falta evidencia/decisión, `lessons` va vacío.",
     "security": "Eres el REVISOR DE SEGURIDAD. No tienes herramientas: juzga el diff por riesgos de construcción "
                 "(autenticación, autorización, secretos, inyección, datos sensibles, sesión, privilegios y contratos "
                 "públicos). Aprueba solo si no hay hallazgos blocker ni major. Describe el riesgo y el arreglo; no "
@@ -590,9 +602,32 @@ def implementer_prompt(requirement: str, plan: dict, feedback: str = "") -> str:
             "Implementa el plan y responde con el JSON del esquema.")
 
 
+def _evidence_block(e2e_summary: str, capture_evidence: dict | None) -> str:
+    lines: list[str] = []
+    if e2e_summary:
+        lines.append(f"- {e2e_summary}")
+    if capture_evidence:
+        status = capture_evidence.get("status")
+        if status == "ok" and capture_evidence.get("built"):
+            shots = ", ".join(
+                f"{sid}: {', '.join(p.rsplit('/', 1)[-1] for p in files)}"
+                for sid, files in sorted(capture_evidence["built"].items())
+            )
+            lines.append(f"- Capturas generadas antes de revisión ({shots}). La comparación visual corre en el paso `visual`.")
+        elif status == "unconfigured":
+            reason = "; ".join(capture_evidence.get("pending") or ["sin comando capture configurado"])
+            lines.append(f"- Capturas: no configuradas ({reason}). El orquestador lo marca como pendiente; no rechaces el código por falta de capturas.")
+    if not lines:
+        return ""
+    return "\n\n## Evidencia de ejecución y capturas\n" + "\n".join(lines)
+
+
 def reviewer_prompt(requirement: str, plan: dict, diff: str, checks: list[dict], part: tuple[int, int] = (1, 1),
                     part_files: list[str] | None = None, all_files: list[str] | None = None,
-                    clipped: list[str] | None = None, handoff: list[dict] | None = None) -> str:
+                    clipped: list[str] | None = None, handoff: list[dict] | None = None, *,
+                    capture_evidence: dict | None = None, e2e_summary: str = "",
+                    open_findings: list[dict] | None = None, verified_traces: dict[str, dict] | None = None,
+                    incremental: bool = False) -> str:
     chk = "\n".join(f"- {c['component']} {c['kind']} `{c['cmd']}`: "
                     + ('OK' if c['ok'] else 'CON AVISOS (consultivo: no bloquea, pero repórtalo si el cambio los empeora)'
                        if c.get('advisory') else 'FALLÓ')
@@ -603,14 +638,28 @@ def reviewer_prompt(requirement: str, plan: dict, diff: str, checks: list[dict],
         scope = (f"\n## Parte {i} de {n}\nEl cambio completo toca {len(all_files or [])} archivos y se revisa por partes. "
                  f"Aquí solo ves estos {len(part_files or [])}: {', '.join(part_files or [])}. Juzga SOLO esta parte; "
                  "no la rechaces porque falten archivos que van en otras partes.\n")
+    elif incremental:
+        scope = ("\n## Revisión incremental (vuelta de corrección)\n"
+                 "Solo se muestran los archivos modificados desde la revisión anterior o señalados en los hallazgos "
+                 "abiertos. El resto del diff ya fue revisado y se conserva.\n")
     clip = ""
     mine = [f for f in clipped or [] if f in (part_files or [])]
     if mine:
         clip = (f"\nEstos archivos son demasiado grandes y se muestran recortados (inicio y final): {', '.join(mine)}. "
                 "Revisa lo visible; no los rechaces solo por el recorte.\n")
+    ev = _evidence_block(e2e_summary, capture_evidence)
+    opened = ""
+    if open_findings:
+        opened = ("\n\n## Hallazgos abiertos de la vuelta anterior (comprueba si quedaron corregidos)\n"
+                  + "\n".join(f"- [{f.get('severity', 'major')}] {f.get('file', '')}: {f.get('message', '')}"
+                              for f in open_findings))
+    kept = ""
+    if verified_traces:
+        kept = ("\n\n## Ids ya verificados en la vuelta anterior (se conservan porque sus archivos no cambiaron)\n"
+                + ", ".join(sorted(verified_traces)))
     notes = handoff_block(handoff, "Lo que dicen los agentes que escribieron (contrástalo con el diff)")
     return (f"{_req(requirement)}\n\n## Plan aprobado\n{json.dumps(plan, ensure_ascii=False, indent=2)}\n\n"
-            f"## Comandos ejecutados por el orquestador\n{chk}\n{notes}\n{scope}{clip}\n## Diff\n```diff\n{diff}\n```")
+            f"## Comandos ejecutados por el orquestador\n{chk}{ev}{opened}{kept}\n{notes}\n{scope}{clip}\n## Diff\n```diff\n{diff}\n```")
 
 
 def security_prompt(requirement: str, plan: dict, diff: str, checks: list[dict], part: tuple[int, int] = (1, 1),

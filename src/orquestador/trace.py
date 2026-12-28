@@ -13,7 +13,7 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-from . import paths
+from . import classification, paths
 from .detect import SECRET_DEFAULTS, SKIP_DIRS
 from .permissions import matches
 from .owners import is_e2e, is_test
@@ -176,8 +176,11 @@ def merge_verdicts(parts: list[list[dict]]) -> dict[str, dict]:
     return best
 
 
-def missing_findings(plan: dict, verdicts: dict[str, dict]) -> list[dict]:
-    """Un id en alcance que el revisor no ve implementado es un hallazgo major: la tarea no cierra así."""
+def missing_findings(plan: dict, verdicts: dict[str, dict], *, evidence_state: dict | None = None) -> list[dict]:
+    """Un id en alcance que el revisor no ve implementado es un hallazgo major: la tarea no cierra así.
+
+    Un `missing` causado solo por falta de ejecución (p. ej. e2e o captura sin correr) no se vuelve major aquí: queda
+    sin verificar y visible al cierre sin abrir una vuelta de código (ADR 0041)."""
     out = []
     for t in plan.get("traces", []):
         tid = str(t.get("id", "")).upper()
@@ -185,7 +188,11 @@ def missing_findings(plan: dict, verdicts: dict[str, dict]) -> list[dict]:
             continue
         v = verdicts.get(tid)
         if v and v["verdict"] == "missing":
-            out.append({"severity": "major", "file": tid, "message": f"{tid} no se ve cumplido en el diff. {v['note']}".strip()})
+            if classification.is_unexecuted_trace_missing(t, v, evidence_state):
+                continue
+            cause = "test" if t.get("how") in TESTED else "code"
+            out.append({"severity": "major", "file": tid, "cause": cause,
+                        "message": f"{tid} no se ve cumplido en el diff. {v['note']}".strip()})
     return out
 
 
@@ -234,7 +241,9 @@ def build_evidence(task: dict, state: dict) -> dict:
     return {"task": task, "generated": datetime.now().isoformat(timespec="seconds"), "rows": rows,
             "gaps": state.get("trace_gaps", []),
             "checks": [{k: c.get(k) for k in ("component", "kind", "cmd", "ok", "advisory")} for c in checks],
-            "commands_ok": commands_ok, "design": state.get("visual")}
+            "commands_ok": commands_ok, "design": state.get("visual"),
+            "pending_evidence": list(state.get("pending_evidence") or []),
+            "pending_decisions": list(state.get("pending_decisions") or [])}
 
 
 def render(ev: dict) -> str:
@@ -265,6 +274,10 @@ def render(ev: dict) -> str:
                   for c in d["compared"]]
         lines += [f"- [{f['severity']}] {f['file']}: {f['message']} [S]" for f in d["findings"]]
         lines += [f"- Por la spec: {x} [S]" for x in d["by_spec"]] + [f"- Sin comparar: {x}" for x in d["pending"]]
+    if ev.get("pending_evidence"):
+        lines += ["", "## Evidencia pendiente", ""] + [f"- {x}" for x in ev["pending_evidence"]]
+    if ev.get("pending_decisions"):
+        lines += ["", "## Decisiones pendientes", ""] + [f"- {x}" for x in ev["pending_decisions"]]
     lines += ["", "«Hecho = sí» exige comandos en verde, la prueba citada (si el id pide prueba) y el veredicto `verified`."]
     return "\n".join(lines) + "\n"
 
