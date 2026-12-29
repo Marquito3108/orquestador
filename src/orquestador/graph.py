@@ -39,7 +39,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
-from . import capture_flow, classification, code_graph, design, lessons, lucene_index, paths, po, prompts, screen_contract
+from . import capture_flow, classification, code_graph, design, lessons, lucene_index, paths, po, prompts, screen_contract, stack
 from . import trace as tr
 from . import workspace as ws
 from .adr import AdrStore, ProjectAdrs, clean_title, primary_location
@@ -598,7 +598,21 @@ def build(ctx: Ctx, checkpointer) -> Any:
         if setup:
             _progress(state["task_id"], "entorno listo: " + ", ".join(f"{s['component']} setup" for s in setup))
         _progress(state["task_id"], "corriendo " + ", ".join(CHECK_KINDS))
-        results = ws.run_checks(p, wd, CHECK_KINDS)
+        needs_stack = bool(p.stack.services) and any(c.commands.e2e and (wd / c.path).is_dir() for c in p.components)
+        if needs_stack:
+            started = time.monotonic()
+            _progress(state["task_id"], "levantando la pila de pruebas")
+            try:
+                stack.up(p, wd, lambda m: _progress(state["task_id"], f"pila: {m}"))
+            except OrqError as exc:  # un fallo del entorno no es del código de la tarea: pausa reanudable (ADR 0043)
+                _pause(state, "checks", f"la pila de pruebas no levantó: {exc}")
+            finally:
+                db.add_active(state["task_id"], time.monotonic() - started)
+        try:
+            results = ws.run_checks(p, wd, CHECK_KINDS)
+        finally:
+            if needs_stack and p.stack.stop == "after_checks":
+                stack.down(p)
         cited = tr.citation_check(p, state.get("plan", {}), wd, changed if _is_design(state) else state.get("changed", []))
         if cited:
             results.append(cited)

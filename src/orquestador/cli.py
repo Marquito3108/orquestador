@@ -20,7 +20,7 @@ from . import tui
 from .graph import Ctx, autopilot, continue_full, mermaid, resume, start
 from . import workspace as ws
 from .init import DefaultsAsker, RichAsker, run_init
-from . import capture_flow, code_graph, design, lucene_index
+from . import capture_flow, code_graph, design, lucene_index, stack
 from .intake import take
 from .jira import JiraClient
 from .prompts import normalize_plan
@@ -164,6 +164,10 @@ def parser() -> argparse.ArgumentParser:
     de = sub.add_parser("design", help="diseño de referencia del proyecto: versión, pantallas y cuáles no tienen imagen")
     de.add_argument("--project")
     de.add_argument("--check", action="store_true", help="prueba captura en un checkout limpio de la base configurada")
+
+    sk = sub.add_parser("stack", help="pila de pruebas e2e del perfil ([stack], ADR 0043): levantar, bajar o ver el estado")
+    sk.add_argument("action", choices=["up", "down", "status"])
+    sk.add_argument("--project")
 
     sub.add_parser("graph", help="grafo LangGraph en Mermaid")
 
@@ -414,6 +418,8 @@ def _dispatch(args, db: Db) -> int:
         return _design(args)
     elif args.cmd == "lessons":
         return _lessons(args)
+    elif args.cmd == "stack":
+        return _stack(args)
     elif args.cmd == "graph":
         print(mermaid())
     elif args.cmd == "tui":
@@ -593,6 +599,24 @@ def _backlog(args, db: Db) -> int:
         db.create_task(task_id, p.slug, item["title"], req, args.mode, parent=item["task_id"])
         db.resolve_backlog(args.item_id, f"convertido en {task_id}", status="promoted")
         console.print(f"Tarea [bold]{task_id}[/] creada ({args.mode}). Ejecuta: orq run {task_id}")
+    return 0
+
+
+def _stack(args) -> int:
+    p = prof.load_slug(args.project)
+    if not p.stack.services:
+        console.print(f"{p.slug} no declara pila de pruebas (bloque [stack] del perfil)")
+        return 0
+    if args.action == "up":
+        names = stack.up(p, p.root_path, lambda m: console.print(m, markup=False))
+        console.print(f"Pila arriba: {', '.join(names)}", markup=False)
+    elif args.action == "down":
+        stack.down(p, lambda m: console.print(m, markup=False))
+    else:
+        rows = stack.status(p)
+        for r in rows:
+            console.print(f"{r['service']} ({r['kind']}): {'arriba' if r['up'] else 'abajo'}", markup=False)
+        return 0 if all(r["up"] for r in rows) else 1
     return 0
 
 

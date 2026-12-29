@@ -375,6 +375,66 @@ def _relative(raw: str, label: str) -> str:
     return v
 
 
+class StackReady(_Model):
+    tcp: int | None = None   # puerto en localhost
+    http: str | None = None  # URL; vale cualquier respuesta menor a 500
+    cmd: str | None = None   # comando que sale con 0 cuando el servicio está listo
+    timeout_s: int = Field(120, ge=1, le=1800)
+
+
+class StackService(_Model):
+    """Un servicio de la pila de pruebas (ADR 0043): un contenedor Docker o un proceso desacoplado."""
+    name: str
+    kind: Literal["docker", "process"] = "process"
+    image: str = ""                  # docker
+    ports: list[str] = []            # docker: "host:contenedor", siempre en 127.0.0.1
+    volumes: list[str] = []          # docker: "{file:nombre}:/ruta:ro"
+    command: str = ""                # process: lo que arranca; docker: argumentos del contenedor
+    cwd: str = ""                    # "component:<nombre>" (checkout de la tarea) | "project:<ruta>" | ruta del proyecto
+    env: dict[str, str] = {}
+    depends_on: list[str] = []
+    ready: StackReady = StackReady()
+    prepare: str = ""                # construye el artefacto (en cwd)
+    artifact: str = ""               # glob desde cwd; se reconstruye si falta o es anterior al último commit
+    after_up: str = ""               # una vez por creación del servicio, ya listo (por ejemplo cargar datos demo)
+
+    @field_validator("name")
+    @classmethod
+    def _name(cls, v: str) -> str:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", v):
+            raise ValueError(f"nombre de servicio inválido: {v!r} (minúsculas, dígitos, - y _)")
+        return v
+
+    @model_validator(mode="after")
+    def _shape(self) -> "StackService":
+        if self.kind == "docker" and not self.image:
+            raise ValueError(f"{self.name}: un servicio docker necesita `image`")
+        if self.kind == "process" and not self.command:
+            raise ValueError(f"{self.name}: un servicio process necesita `command`")
+        return self
+
+
+class StackFile(_Model):
+    """Archivo del proyecto copiado al estado de la pila con reemplazos (por ejemplo, la configuración de un proxy)."""
+    name: str
+    src: str                         # relativa a la raíz del proyecto
+    replace: list[tuple[str, str]] = []
+
+
+class Stack(_Model):
+    """Pila de pruebas e2e (ADR 0043). Vacía = el orquestador no levanta nada."""
+    services: list[StackService] = []
+    files: list[StackFile] = []
+    stop: Literal["never", "after_checks"] = "never"  # after_checks = se baja al terminar cada corrida de comandos
+
+    @model_validator(mode="after")
+    def _unique(self) -> "Stack":
+        names = [s.name for s in self.services]
+        if len(names) != len(set(names)):
+            raise ValueError("[stack] hay servicios con el mismo nombre")
+        return self
+
+
 class ProjectProfile(_Model):
     version: int = 1
     name: str
@@ -398,6 +458,7 @@ class ProjectProfile(_Model):
     quality: Quality = Quality()
     adr: Adrs = Adrs()
     design: Design = Design()
+    stack: Stack = Stack()
 
     @field_validator("root")
     @classmethod

@@ -223,6 +223,14 @@ Ver `docs/adr/` (ADR propios del orquestador). En resumen:
   Solo una diferencia visual grave confirmada abre otra vuelta de implementación. Una revisión inconclusa, una evidencia o
   decisión pendiente, una diferencia visual pendiente o una E2E saltada impide la fusión automática (ADR 0040 y 0041).
 
+- `[stack]` en el perfil declara la pila que necesitan las e2e (ADR 0043): servicios `docker` o `process` con puertos,
+  espera de salud (`tcp`, `http` o `cmd`), `depends_on`, secretos al azar (`{secret:n}`, `{secret64:n}`), un artefacto que
+  se reconstruye si es anterior al último commit (`prepare` y `artifact`) y datos iniciales (`after_up`). Antes de correr
+  los checks, si algún componente tiene `e2e`, el orquestador la levanta (idempotente: reutiliza lo que ya corre con la
+  misma especificación y reinicia lo que cambió, como un frontend de otro checkout). Un fallo de la pila pausa la tarea
+  por entorno y no cuenta como fallo de código. `stop = "after_checks"` la baja al terminar cada corrida. A mano:
+  `orq stack up|down|status --project <slug>`.
+
 ## Pruebas
 
 ```powershell
