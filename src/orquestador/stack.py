@@ -30,6 +30,7 @@ from urllib.request import ProxyHandler, build_opener
 from . import paths
 from .errors import OrqError
 from .profile import ProjectProfile, StackService
+from .shell import run_shell
 
 WIN = os.name == "nt"
 _MARK = re.compile(r"\{(secret|secret64|container|artifact|file):([A-Za-z0-9_.-]+)\}|\{state\}")
@@ -63,13 +64,11 @@ def container_name(profile: ProjectProfile, service: str) -> str:
 
 def _sh(cmd: str, cwd: Path | None = None, env: dict | None = None, timeout: int = 900,
         stdin: Path | None = None) -> tuple[bool, str]:
-    try:
-        with (stdin.open("rb") if stdin else open(os.devnull, "rb")) as fin:
-            proc = subprocess.run(cmd, shell=True, cwd=cwd, env=env, stdin=fin, capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace", timeout=timeout)
-    except subprocess.TimeoutExpired:
+    with (stdin.open("rb") if stdin else open(os.devnull, "rb")) as fin:
+        code, out, err = run_shell(cmd, cwd, env, timeout, fin)
+    if code is None:
         return False, f"timeout ({timeout}s)"
-    return proc.returncode == 0, (proc.stdout + proc.stderr).strip()
+    return code == 0, (out + err).strip()
 
 
 def _docker(*args: str) -> tuple[bool, str]:

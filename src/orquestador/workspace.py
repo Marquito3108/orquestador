@@ -21,6 +21,7 @@ from .detect import SKIP_DIRS
 from .errors import OrqError
 from .permissions import matches
 from .profile import Component, ProjectProfile
+from .shell import run_shell
 
 REVIEW_BATCH_CHARS = 150_000   # contexto de diff por llamada al revisor
 FILE_DIFF_CHARS = 120_000      # un solo archivo mayor que esto se revisa recortado y se reporta
@@ -561,18 +562,12 @@ def push(wd: Workdir, remote: str, commits: list[dict]) -> list[str]:
 # ---------------------------------------------------------------- comandos del proyecto (los corre el orquestador)
 
 def _run(cmd: str, cwd: Path, timeout_s: int, kind: str, env: dict[str, str] | None = None) -> tuple[bool, int, str]:
-    try:
-        proc = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=timeout_s, env={**os.environ, **env} if env else None)
-        return proc.returncode == 0, proc.returncode, proc.stdout + proc.stderr
-    except subprocess.TimeoutExpired as e:
-        partial = ""
-        for chunk in (e.stdout, e.stderr):
-            if chunk:
-                partial += chunk.decode("utf-8", "replace") if isinstance(chunk, bytes) else chunk
-        hint = (" Si las pruebas ya pasaron, la suite no terminó sola: algo queda abierto (conexión a BD, servidor, "
-                "timer). Ciérralo al final de las pruebas en vez de subir el tope." if kind in ("test", "e2e") else "")
-        return False, -1, f"{partial[-2000:]}\ntimeout ({timeout_s}s).{hint}"
+    code, out, err = run_shell(cmd, cwd, {**os.environ, **env} if env else None, timeout_s)
+    if code is not None:
+        return code == 0, code, out + err
+    hint = (" Si las pruebas ya pasaron, la suite no terminó sola: algo queda abierto (conexión a BD, servidor, "
+            "timer). Ciérralo al final de las pruebas en vez de subir el tope." if kind in ("test", "e2e") else "")
+    return False, -1, f"{(out + err)[-2000:]}\ntimeout ({timeout_s}s).{hint}"
 
 
 def run_setup(profile: ProjectProfile, workdir: Path) -> list[dict]:
