@@ -454,15 +454,30 @@ def build(ctx: Ctx, checkpointer) -> Any:
                 po.admit(ctx, tid, "question", title, t.get("detail", ""))
         return {"critical": crit}
 
+    def _unverifiable(state: TaskState) -> list[str]:
+        """Lo que el plan pide comprobar en ejecución y el perfil no puede ejecutar: se sabe al planificar, no al cerrar."""
+        pl, out = state.get("plan", {}), []
+        if any(t.get("how") == "e2e" for t in pl.get("traces", [])) and not any(c.commands.e2e for c in p.components):
+            out.append("el plan cubre ids con e2e y el perfil no tiene comando `e2e`: ninguna e2e se ejecutará y esos ids "
+                       "quedarán sin verificar al cierre")
+        if _is_design(state) and not _capture_configured(state):
+            out.append(f"el plan toca pantallas y {_unconfigured_capture_msg(state)}: no habrá capturas ni comparación visual")
+        return out
+
     def gate_plan(state: TaskState) -> dict:
         crit = state.get("critical", [])
         errors = _design_errors(state)
+        unverifiable = _unverifiable(state)
+        if unverifiable:
+            db.event(state["task_id"], "plan_warning", "; ".join(unverifiable))
         if state["mode"] == "full" and not crit and not errors:
-            return {"detail": "GATE-PLAN aprobado por el orquestador (full)"}
+            return {"detail": "GATE-PLAN aprobado por el orquestador (full)"
+                              + (f"; sin forma de verificar: {'; '.join(unverifiable)}" if unverifiable else "")}
         rounds = state.get("plan_rounds", 0)
         warns = critical_reasons(state["plan"], p) if not crit else []
         warns += [f"trazabilidad: {g}" for g in state.get("trace_gaps", [])]
         warns += [f"diseño: {w}" for w in errors]
+        warns += [f"verificación: {w}" for w in unverifiable]
         ux_note = state.get("ux") or {}
         if ux_note.get("verdict") == "changes_needed":
             warns.append("UX pide cambios: " + (ux_note.get("summary") or ""))

@@ -6,7 +6,9 @@ import re
 import secrets
 import socket
 import tempfile
+import shutil
 import threading
+import time
 import zlib
 from pathlib import Path
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
@@ -14,6 +16,14 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 from . import design, paths, workspace as ws
 from .errors import OrqError
 from .screen_contract import screen_id
+
+
+PREFLIGHT_TRIES = 3
+PREFLIGHT_WAIT_S = 2.0
+
+
+class _NotServed(OrqError):
+    """El comando de captura terminó y el servidor no sirvió la prueba de pertenencia: suele ser un arranque lento."""
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -144,7 +154,10 @@ def _capture(profile, workdir: Path, comp, cases: list[dict], out: Path, *, pref
         if not ok:
             raise OrqError(why)
         if not verified.is_set():
-            raise OrqError(f"{comp.name}: el servidor no sirvió la prueba de pertenencia al checkout en {origin}")
+            raise _NotServed(
+                f"{comp.name}: el servidor no sirvió la prueba de pertenencia al checkout en {origin}. "
+                f"`{comp.commands.capture}` debe servir `{static.relative_to(checkout).as_posix()}` en ORQ_PORT "
+                "y dejar ORQ_CAPTURE_READY cuando el servidor responda")
         return _verify_images(out, cases, origin, token)
     finally:
         stop.set()
@@ -186,8 +199,17 @@ def preflight(profile, ref: design.Reference, *, out: Path | None = None) -> dic
         try:
             ws._link_dependencies(profile, checkout, [comp])
             out = out or paths.captures_dir(profile.slug, "preflight")
-            _capture(profile, checkout, comp, [{"id": sid, "widths": profile.quality.viewports or [360, 1440]}],
-                     out, preflight=True)
+            for attempt in range(1, PREFLIGHT_TRIES + 1):
+                try:
+                    _capture(profile, checkout, comp, [{"id": sid, "widths": profile.quality.viewports or [360, 1440]}],
+                             out, preflight=True)
+                    break
+                except _NotServed as exc:
+                    if attempt == PREFLIGHT_TRIES:
+                        raise OrqError(f"{exc} (tras {PREFLIGHT_TRIES} intentos)") from exc
+                    time.sleep(PREFLIGHT_WAIT_S * attempt)
+                    for leftover in out.iterdir():
+                        shutil.rmtree(leftover) if leftover.is_dir() else leftover.unlink()
         finally:
             ws.unlink_links(checkout)
             ws.git(source, "worktree", "remove", "--force", str(dest))

@@ -139,7 +139,8 @@ ROLE_INTRO = {
                "sin la marca ADR: el orquestador asigna el número. Si `needed` es verdadero, `consequences` "
                "describe los efectos de la decisión; no lo dejes vacío.\n"
                "Trazabilidad: en `traces` va CADA id de spec del requerimiento (reglas, historias, criterios, endpoints, "
-               "pantallas…) con cómo se cumple: `code`, `test`, `e2e` u `out_of_scope`. Un criterio de aceptación se cubre "
+               "pantallas…) con cómo se cumple. `id` es solo el identificador corto (`QC-1`), sin la frase del criterio; "
+               "la descripción va en `detail`. Cómo se cumple: `code`, `test`, `e2e` u `out_of_scope`. Un criterio de aceptación se cubre "
                "con `test` o `e2e`, y el archivo de esa prueba va en `files`. `out_of_scope` exige el motivo en `detail` "
                "y una entrada en `questions` o `followups`: nada se omite en silencio. Si una operación, campo, mensaje u "
                "obligatoriedad viene en la spec, el plan lo implementa tal cual; si la spec choca consigo misma, es una "
@@ -577,6 +578,9 @@ def normalize_plan(plan: object) -> dict:
     for t in traces:
         if t.get("how", "code") not in TRACE_HOW:
             raise OrqError(f"`traces`: `how` de {t['id']} debe ser {', '.join(TRACE_HOW)}")
+    from .trace import split_id
+    traces = [{**t, "id": split_id(t["id"])[0], "detail": " — ".join(x for x in (split_id(t["id"])[1], str(t.get("detail", ""))) if x)}
+              for t in traces]
     return {"summary": summary.strip(), "steps": strings("steps", required=True), "files": files, "remove": remove,
             "risk": risk, "questions": strings("questions"), "assumptions": strings("assumptions"),
             "followups": cleaned, "screens": _normalize_screens(plan.get("screens", [])),

@@ -16,6 +16,11 @@ from orquestador.errors import OrqError
 from orquestador.profile import Commands, Component, Design, Workspace
 
 
+@pytest.fixture(autouse=True)
+def no_wait(monkeypatch):
+    monkeypatch.setattr(capture_flow, "PREFLIGHT_WAIT_S", 0)
+
+
 def _png(width):
     def chunk(name, data):
         return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
@@ -93,4 +98,29 @@ def test_preflight_uses_committed_base_and_checks_every_capture(repo, tmp_path, 
         assert capture_flow.preflight(p, ref, out=out) == {".": base}
         assert (out / "SCR-1-1440.png").is_file()
     assert not list((repo / "public").glob("orq-probe-*"))
+    assert git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
+
+
+def test_preflight_retries_a_slow_server_and_names_the_attempts_when_it_never_serves(repo, tmp_path, monkeypatch):
+    (repo / "public").mkdir()
+    (repo / "public" / "checkout.txt").write_text("base", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "base")
+    p = make_profile(repo, workspace=Workspace(isolation="worktree", base_branch="main"),
+                     components=[Component(name="web", path=".", kind="frontend", commands=Commands(capture="node capture.mjs"))])
+    p.design = Design(source="prototipo", ref="v1", paths=["entrega"], screen_pattern=r"SCR-\d+", preflight_screen="SCR-1")
+    ref = design.Reference(tmp_path, "v1", "abc", {"SCR-1": design.Screen("SCR-1", images=["ref.png"])})
+    out = tmp_path / "out"
+    out.mkdir()
+    calls = []
+
+    def never_serves(profile, workdir, comp, env):
+        calls.append(env["ORQ_PORT"])
+        (out / "resto.tmp").write_text("x", encoding="utf-8")
+        return True, ""
+
+    monkeypatch.setattr(workspace, "run_capture", never_serves)
+    with pytest.raises(OrqError, match=r"pertenencia.*node capture\.mjs.*ORQ_CAPTURE_READY.*tras 3 intentos"):
+        capture_flow.preflight(p, ref, out=out)
+    assert len(calls) == 3
     assert git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1

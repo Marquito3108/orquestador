@@ -402,3 +402,44 @@ def test_t25_bad_id_pattern_is_rejected(repo):
         ProjectProfile(name="x", slug="x", root=str(repo), architecture="otro", trace={"id_pattern": "("})
     with pytest.raises(Exception, match="advisory_checks"):
         Quality(advisory_checks=["deploy"])
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ("QC-1", ("QC-1", "")),
+    ("QC-1 RPC OBTENERIDENTIDAD sin token", ("QC-1", "RPC OBTENERIDENTIDAD sin token")),
+    ("QC-1: RPC sin token", ("QC-1", "RPC sin token")),
+    ("INV-P-35 — desborda a 360 px", ("INV-P-35", "desborda a 360 px")),
+    ("T3-AC-CONTRASTE medido", ("T3-AC-CONTRASTE", "medido")),
+    ("sin id pero con frase larga", ("sin id pero con frase larga", "")),
+    ("DATOS DE LA BASE", ("DATOS DE LA BASE", "")),
+])
+def test_split_id_keeps_the_short_token(raw, expected):
+    assert tr.split_id(raw) == expected
+
+
+def test_plan_normalization_moves_the_criterion_text_to_detail():
+    out = prompts.normalize_plan(plan(traces=[
+        {"id": "qc-1 RPC en SESION.PROTO sin token", "how": "test", "detail": "cubre el proto"},
+        {"id": "REQ-2", "how": "code", "detail": ""}]))
+    assert out["traces"][0] == {"id": "QC-1", "how": "test",
+                                "detail": "RPC en SESION.PROTO sin token — cubre el proto"}
+    assert out["traces"][1]["id"] == "REQ-2"
+
+
+def test_citation_check_accepts_the_short_token_for_a_long_stored_id(tmp_path):
+    rel = "src/test/java/SesionTest.java"
+    (tmp_path / rel).parent.mkdir(parents=True)
+    (tmp_path / rel).write_text('@DisplayName("QC-1: sin token") void a() {}', encoding="utf-8")
+    long_id = "QC-1 RPC OBTENERIDENTIDAD EN SESION.PROTO SIN TOKEN"
+    found = tr.cited_in_tests(tmp_path, [long_id, "QC-10"], [rel])
+    assert found[long_id] == [rel]
+    assert found["QC-10"] == []
+
+
+def test_gate_warns_when_the_plan_needs_an_e2e_the_profile_cannot_run(ctx_factory):
+    pl = plan(files=["nuevo.py", "e2e/flujo.spec.ts"], traces=[{"id": "AC-9", "how": "e2e", "detail": ""}])
+    ctx = ctx_factory({"planner": pl})
+    ctx.db.create_task("W1", "demo", "t", "req", "supervised")
+    res = start(ctx, "W1")
+    assert any(w.startswith("verificación:") and "`e2e`" in w for w in res["gate"]["warnings"])
+    assert any(e["kind"] == "plan_warning" for e in ctx.db.events("W1"))

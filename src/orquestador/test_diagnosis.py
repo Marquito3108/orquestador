@@ -341,6 +341,12 @@ def _clean(text: str) -> str:
     return re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
 
 
+def _excerpt(text: str, lines: int = 40, chars: int = 3000) -> str:
+    """Las últimas líneas con contenido de la salida del comando: lo que quien reanuda necesita para saber qué pasó."""
+    kept = [line.rstrip() for line in text.splitlines() if line.strip()]
+    return "\n".join(kept[-lines:])[-chars:]
+
+
 def _assertion(failure: dict) -> bool:
     return bool(failure["line"] and failure["test_name"] and re.search(
         r"\b(?:AssertionError|assert\b|expect\()", failure["assertion"], re.I))
@@ -388,7 +394,8 @@ def diagnose_test_failures(profile: ProjectProfile, workdir: Path, checks: list[
                 "status": "unknown",
                 "runner": "unknown",
                 "failures": [],
-                "message": f"Unrecognized test runner for check: {cmd!r}; continuing with normal retry."
+                "message": f"Unrecognized test runner for check: {cmd!r}; continuing with normal retry.",
+                "tail": _excerpt(tail),
             })
             continue
 
@@ -415,7 +422,8 @@ def diagnose_test_failures(profile: ProjectProfile, workdir: Path, checks: list[
                 "status": "pause",
                 "runner": runner,
                 "failures": [],
-                "message": "No individual test files or failures could be identified (possible build/syntax error)."
+                "message": "No individual test files or failures could be identified (possible build/syntax error).",
+                "tail": _excerpt(tail),
             })
             continue
 

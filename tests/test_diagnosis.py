@@ -268,6 +268,19 @@ def test_diagnose_test_failures_pause_due_to_no_failures_identified(tmp_path):
     assert "No individual test files" in diagnoses[0]["message"]
 
 
+def test_pause_keeps_the_tail_of_the_command_output(tmp_path):
+    profile = ProjectProfile(
+        name="demo", slug="demo", root=str(tmp_path), architecture="monolito",
+        components=[Component(name="app", path=".", kind="backend", commands=Commands(test="pytest"))]
+    )
+    log = "\n".join(f"ruido {i}" for i in range(100)) + "\n\nerror TS2304: Cannot find name 'Foo'.\n"
+    diagnoses = diagnose_test_failures(profile, tmp_path, [
+        {"component": "app", "kind": "test", "cmd": "pytest", "ok": False, "code": 1, "tail": log}])
+    tail = diagnoses[0]["tail"]
+    assert tail.endswith("error TS2304: Cannot find name 'Foo'.")
+    assert "ruido 99" in tail and "ruido 10" not in tail and len(tail.splitlines()) == 40
+
+
 def test_diagnose_test_failures_pause_due_to_non_reproducible(tmp_path):
     profile = ProjectProfile(
         name="demo", slug="demo", root=str(tmp_path), architecture="monolito",

@@ -25,6 +25,21 @@ VERDICT_RANK = {"missing": 0, "partial": 1, "verified": 2}
 MAX_TEST_FILE_CHARS = 400_000
 
 
+_ID_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_.]*(?:-[A-Za-z0-9_.]+)+")
+
+
+def split_id(raw: str) -> tuple[str, str]:
+    """Separa el id corto (`QC-1`) del texto que un planificador pegó detrás (`QC-1: RPC ... sin token`).
+
+    Un id sin espacios o sin token reconocible vuelve igual y sin resto. Las pruebas citan el token corto, no la frase."""
+    raw = raw.strip()
+    head, _, rest = raw.partition(" ")
+    token = head.rstrip(":.,;)—–-")
+    if rest.strip() and _ID_TOKEN.fullmatch(token) and any(ch.isdigit() for ch in token):
+        return token, rest.strip(" :—–-")
+    return raw, ""
+
+
 def ids_in(text: str, profile: ProjectProfile) -> list[str]:
     """Ids de spec en un texto, en orden de aparición y sin repetir. Las claves de Jira del proyecto no son specs."""
     pattern = profile.trace.pattern()
@@ -131,6 +146,7 @@ def cited_in_tests(workdir: Path, trace_ids: list[str], changed: list[str]) -> d
     """Para cada id, las pruebas que lo citan. Primero mira las pruebas que cambió la tarea; luego las que ya existían."""
     wanted = {i.upper() for i in trace_ids}
     found: dict[str, list[str]] = {i: [] for i in wanted}
+    needle = {i: split_id(i)[0].upper() for i in wanted}
     if not wanted:
         return found
     changed_tests = [f for f in changed if is_test(f) or is_e2e(f)]
@@ -142,7 +158,7 @@ def cited_in_tests(workdir: Path, trace_ids: list[str], changed: list[str]) -> d
         except OSError:
             continue
         for i in wanted:
-            if re.search(rf"(?<![A-Z0-9]){re.escape(i)}(?!\d)", text):
+            if re.search(rf"(?<![A-Z0-9]){re.escape(needle[i])}(?!\d)", text):
                 found[i].append(rel)
     return found
 
