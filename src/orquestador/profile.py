@@ -14,7 +14,11 @@ from . import paths
 from .errors import ConfigError
 
 DEFAULT_IGNORE = ["**/__pycache__/**", "**/*.pyc", "**/.pytest_cache/**", "**/.mypy_cache/**", "**/.ruff_cache/**",
-                  "**/.tox/**", "**/node_modules/**", "**/.gradle/**", "**/.DS_Store", "**/Thumbs.db"]
+                  "**/.tox/**", "**/node_modules/**", "**/.gradle/**", "**/.DS_Store", "**/Thumbs.db",
+                  # Salidas de pruebas y builds: el tester no las "cambió", las generó el comando.
+                  "**/coverage/**", "**/htmlcov/**", "**/.coverage", "**/.coverage.*", "**/.nyc_output/**",
+                  "**/test-results/**", "**/playwright-report/**", "**/blob-report/**", "**/junit*.xml",
+                  "**/target/**", "**/dist/**", "**/.next/**", "**/.angular/**", "**/.vite/**", "**/*.tsbuildinfo"]
 
 # (planificador, implementador, revisor)
 MODEL_PRESETS = {
@@ -203,6 +207,12 @@ class Workspace(_Model):
     merge_on_close: bool = False  # tras el cierre, fusiona orq/<tarea> a la base con --no-ff
     # Artefactos que generan las pruebas/builds: nunca cuentan como cambio de la tarea ni entran al commit.
     ignore: list[str] = Field(default_factory=lambda: list(DEFAULT_IGNORE))
+
+    @field_validator("ignore")
+    @classmethod
+    def _with_default_ignore(cls, v: list[str]) -> list[str]:
+        """Los perfiles ya guardados conservan sus patrones y ganan los artefactos de prueba que se añadieron después."""
+        return list(dict.fromkeys([*v, *DEFAULT_IGNORE]))
 
 
 JiraWrite = Literal["read", "comment", "comment_transition"]

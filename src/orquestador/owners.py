@@ -47,12 +47,28 @@ def is_test(path: str) -> bool:
             or ".spec." in name or ".test." in name)
 
 
+SUPPORT_DIRS = ("__mocks__", "__snapshots__", "__fixtures__", "fixtures", "testdata", "test-data",
+                "androidTest", "cypress/support")
+SUPPORT_NAMES = ("conftest.py", "setupTests.*", "setup-tests.*", "test-utils.*", "test_utils.*", "testutils.*",
+                 "jest.config.*", "jest.setup.*", "vitest.config.*", "vitest.setup.*", "playwright.config.*",
+                 "karma.conf.*", "pytest.ini", "*Tests.java", "*Test.java", "*Tests.kt", "*Test.kt", "*Tests.cs", "*IT.java")
+
+
+def is_test_support(path: str) -> bool:
+    """Soporte de pruebas que no se nombra como prueba: mocks, fixtures, snapshots, setup y configuración del runner."""
+    p = _norm(path)
+    name = p.rsplit("/", 1)[-1]
+    if any(f"/{d}/" in f"/{p}" for d in SUPPORT_DIRS):
+        return True
+    return matches(name, list(SUPPORT_NAMES))
+
+
 def owner_of(path: str) -> str:
     if is_infra(path):
         return DEVOPS
     if is_e2e(path):
         return E2E
-    if is_test(path):
+    if is_test(path) or is_test_support(path):
         return TESTER
     return IMPLEMENTER
 

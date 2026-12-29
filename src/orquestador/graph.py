@@ -86,6 +86,7 @@ class TaskState(TypedDict, total=False):
     active_from: float         # active_s al reabrir o tras una decisión humana: el tope por tarea cuenta desde ahí (ADR 0028)
     changed: list[str]
     violations: list[str]
+    zone_notes: list[str]      # archivos que un escritor cambió fuera de su zona pero dentro del perfil: aviso, no bloqueo
     checks: list[dict]
     checked_tree: str
     design_base: dict[str, str]
@@ -531,6 +532,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
                 # Una vuelta nueva empieza aquí: borra las violaciones de la vuelta anterior y arma el relevo. Las zonas
                 # que no se repiten conservan lo que hicieron en la vuelta anterior.
                 violations: list[str] = []
+                notes: list[str] = []
                 mark = "(vuelta anterior) "
                 handoff = [{**h, "summary": mark + h.get("summary", "").removeprefix(mark)}
                            for h in state.get("handoff") or [] if only and h["role"] not in groups]
@@ -538,6 +540,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
                     _progress(state["task_id"], "corrige solo: " + ", ".join(r for r in WRITERS if r in groups))
             else:
                 violations = list(state.get("violations") or [])
+                notes = list(state.get("zone_notes") or [])
                 handoff = list(state.get("handoff") or [])
             cost = state.get("cost_usd", 0.0)
             if _writer_runs(role, groups):
@@ -552,8 +555,10 @@ def build(ctx: Ctx, checkpointer) -> Any:
                     "blocked": [str(b)[:300] for b in out.get("blocked", [])][:10]}]
                 for f in ws.changed_files(wd, baseline, p.workspace.ignore):
                     if f not in before and owner_of(f) != role:
-                        violations.append(f"{f}: lo cambió {role} y esa ruta es de {owner_of(f)}")
-            upd: dict = {"baseline": baseline, "violations": violations, "handoff": handoff, "cost_usd": cost}
+                        # La zona es orden interno: lo que protege es el perfil (secretos, rutas protegidas, write_paths),
+                        # que `check_changes` aplica al final a todo el diff. Aquí solo se avisa.
+                        notes.append(f"{f}: lo cambió {role} y esa ruta es de {owner_of(f)}")
+            upd: dict = {"baseline": baseline, "violations": violations, "zone_notes": notes, "handoff": handoff, "cost_usd": cost}
             if role == WRITERS[-1]:
                 removed = ws.remove_planned(wd, state.get("plan", {}).get("remove") or [])
                 if removed:
@@ -1243,7 +1248,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
         return upd
 
     def _advisory_warnings(state: TaskState) -> list[str]:
-        return [f"{c['kind']} de {c['component']} con avisos (consultivo): `{c['cmd']}`"
+        return [f"zona: {n}" for n in state.get("zone_notes") or []] + [f"{c['kind']} de {c['component']} con avisos (consultivo): `{c['cmd']}`"
                 for c in state.get("checks", []) if c.get("advisory") and not c["ok"]]
 
     def _will_push(mode: str) -> bool:
