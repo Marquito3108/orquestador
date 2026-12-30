@@ -603,7 +603,12 @@ def build(ctx: Ctx, checkpointer) -> Any:
         if setup:
             _progress(state["task_id"], "entorno listo: " + ", ".join(f"{s['component']} setup" for s in setup))
         _progress(state["task_id"], "corriendo " + ", ".join(CHECK_KINDS))
-        needs_stack = bool(p.stack.services) and any(c.commands.e2e and (wd / c.path).is_dir() for c in p.components)
+        with_e2e = [c for c in p.components if c.commands.e2e and (wd / c.path).is_dir()]
+        scoped_out = [c.name for c in with_e2e
+                      if ws.SPECS_MARK in c.commands.e2e and not ws.e2e_specs(c, wd, changed)]
+        if scoped_out:
+            _progress(state["task_id"], "e2e sin specs de esta tarea, no se ejecuta: " + ", ".join(scoped_out))
+        needs_stack = bool(p.stack.services) and len(scoped_out) < len(with_e2e)
         if needs_stack:
             started = time.monotonic()
             _progress(state["task_id"], "levantando la pila de pruebas")
@@ -614,7 +619,7 @@ def build(ctx: Ctx, checkpointer) -> Any:
             finally:
                 db.add_active(state["task_id"], time.monotonic() - started)
         try:
-            results = ws.run_checks(p, wd, CHECK_KINDS)
+            results = ws.run_checks(p, wd, CHECK_KINDS, changed)
         finally:
             if needs_stack and p.stack.stop == "after_checks":
                 stack.down(p)
@@ -624,7 +629,8 @@ def build(ctx: Ctx, checkpointer) -> Any:
         failed = [c for c in results if not c["ok"] and not c.get("advisory")]
         environmental = [
             c for c in failed
-            if (c["kind"] == "e2e" and (c.get("code") in (126, 127) or _ENV_ERR.search(c.get("tail", ""))))
+            # -1 = la e2e no cupo en el tope: ningún escritor lo arregla, así que no gasta una vuelta (ADR 0045)
+            if (c["kind"] == "e2e" and (c.get("code") in (-1, 126, 127) or _ENV_ERR.search(c.get("tail", ""))))
             or (_is_design(state) and c["kind"] not in ("test", "e2e")
                 and (c.get("code") in (-1, 126, 127) or _ENV_ERR.search(c.get("tail", ""))))
         ]

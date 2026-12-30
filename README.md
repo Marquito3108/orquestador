@@ -230,6 +230,10 @@ Ver `docs/adr/` (ADR propios del orquestador). En resumen:
   misma especificación y reinicia lo que cambió, como un frontend de otro checkout). Un fallo de la pila pausa la tarea
   por entorno y no cuenta como fallo de código. `stop = "after_checks"` la baja al terminar cada corrida. A mano:
   `orq stack up|down|status --project <slug>`.
+- El comando `e2e` puede llevar `{specs}` (ADR 0045): el orquestador lo sustituye por las specs e2e que la tarea creó o
+  cambió, por ejemplo `e2e = "npx playwright test {specs}"`. Sin specs de la tarea, la e2e no se ejecuta ni se levanta
+  la pila. Sin `{specs}` corre la suite completa. Una e2e que agota `gates.command_timeout_s` pausa la tarea por
+  entorno y no gasta una vuelta de agentes.
 
 ## Pruebas
 

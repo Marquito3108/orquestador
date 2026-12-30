@@ -19,6 +19,7 @@ from . import adr as adr_mod
 from . import paths
 from .detect import SKIP_DIRS
 from .errors import OrqError
+from .owners import is_e2e
 from .permissions import matches
 from .profile import Component, ProjectProfile
 from .shell import run_shell
@@ -565,8 +566,13 @@ def _run(cmd: str, cwd: Path, timeout_s: int, kind: str, env: dict[str, str] | N
     code, out, err = run_shell(cmd, cwd, {**os.environ, **env} if env else None, timeout_s)
     if code is not None:
         return code == 0, code, out + err
-    hint = (" Si las pruebas ya pasaron, la suite no terminó sola: algo queda abierto (conexión a BD, servidor, "
-            "timer). Ciérralo al final de las pruebas en vez de subir el tope." if kind in ("test", "e2e") else "")
+    hint = ""
+    if kind == "test":
+        hint = (" Si las pruebas ya pasaron, la suite no terminó sola: algo queda abierto (conexión a BD, servidor, "
+                "timer). Ciérralo al final de las pruebas en vez de subir el tope.")
+    elif kind == "e2e":
+        hint = (" La e2e no terminó en el tope: no es un fallo del código de la tarea. Acota el comando `e2e` del perfil "
+                "a las specs de la tarea con `{specs}` o sube `gates.command_timeout_s`.")
     return False, -1, f"{(out + err)[-2000:]}\ntimeout ({timeout_s}s).{hint}"
 
 
@@ -593,9 +599,38 @@ def run_capture(profile: ProjectProfile, workdir: Path, comp: Component, env: di
     return ok, "" if ok else f"`{comp.commands.capture}` ({comp.name}) terminó con código {code}:\n{out[-1500:]}"
 
 
-def run_checks(profile: ProjectProfile, workdir: Path, kinds: tuple[str, ...]) -> list[dict]:
+SPECS_MARK = "{specs}"
+_SAFE_SPEC = re.compile(r"[\w./@+\- \[\]()]+")
+
+
+def e2e_specs(comp: Component, workdir: Path, changed: list[str] | None) -> list[str]:
+    """Specs e2e que la tarea creó o cambió en este componente, relativas a su carpeta (ADR 0045). Solo archivos de
+    prueba que existen: un helper de `e2e/` no es una spec y una spec borrada no se puede correr."""
+    prefix = "" if comp.path == "." else comp.path + "/"
+    out = []
+    for raw in changed or []:
+        f = raw.replace("\\", "/").removeprefix("./")
+        if not f.startswith(prefix):
+            continue
+        rel = f[len(prefix):]
+        name = rel.rsplit("/", 1)[-1]
+        if not is_e2e(rel) or not any(tag in name for tag in (".spec.", ".test.", ".e2e.", ".cy.")):
+            continue
+        if not (workdir / comp.path / rel).is_file():
+            continue
+        if rel.startswith("-") or not _SAFE_SPEC.fullmatch(rel):
+            raise OrqError(f"e2e de {comp.name}: el nombre de spec `{rel}` no se puede pasar al comando; renómbrala")
+        out.append(rel)
+    return sorted(set(out))
+
+
+def run_checks(profile: ProjectProfile, workdir: Path, kinds: tuple[str, ...],
+               changed: list[str] | None = None) -> list[dict]:
     """Corre los comandos del perfil. Los tipos de `quality.advisory_checks` (audit, por omisión) se reportan pero no
-    hacen fallar la tarea: suelen señalar deuda previa que el agente no puede resolver en su zona."""
+    hacen fallar la tarea: suelen señalar deuda previa que el agente no puede resolver en su zona.
+
+    Si el comando `e2e` lleva `{specs}`, corre solo las specs e2e que la tarea cambió (`changed`); sin ninguna, no se
+    ejecuta (ADR 0045)."""
     results = []
     advisory = set(profile.quality.advisory_checks)
     for comp in profile.components:
@@ -605,9 +640,17 @@ def run_checks(profile: ProjectProfile, workdir: Path, kinds: tuple[str, ...]) -
         for kind, cmd in comp.commands.items():
             if kind not in kinds:
                 continue
+            specs = None
+            if kind == "e2e" and SPECS_MARK in cmd:
+                specs = e2e_specs(comp, workdir, changed)
+                if not specs:
+                    continue
+                cmd = cmd.replace(SPECS_MARK, " ".join(f'"{s}"' for s in specs))
             ok, code, out = _run(cmd, cwd, profile.gates.command_timeout_s, kind)
             result = {"component": comp.name, "kind": kind, "cmd": cmd, "ok": ok, "code": code,
                       "tail": out[-3000:], "advisory": kind in advisory}
+            if specs:
+                result["specs"] = specs
             if kind == "e2e":
                 # El resumen de un runner puede quedar fuera de la cola (por ejemplo, después hay logs de teardown).
                 clean = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", out)
